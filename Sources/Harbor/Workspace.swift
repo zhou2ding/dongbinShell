@@ -1,0 +1,564 @@
+import AppKit
+import RemoteCore
+import SwiftTerm
+import SwiftUI
+
+@MainActor
+final class HarborTerminalView: LocalProcessTerminalView {
+    var committedText: ((String) -> Void)?
+    var pastedText: ((String) -> Void)?
+    var forwardedKeyTime: TimeInterval?
+    private var replaying = false
+
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        super.insertText(string, replacementRange: replacementRange)
+        guard !replaying else { return }
+        if let forwardedKeyTime, NSApp.currentEvent?.type == .keyDown,
+           NSApp.currentEvent?.timestamp == forwardedKeyTime { return }
+        if let text = string as? String { committedText?(text) }
+    }
+
+    override func paste(_ sender: Any) {
+        let text = NSPasteboard.general.string(forType: .string)
+        super.paste(sender)
+        if let text { pastedText?(text) }
+    }
+
+    func replay(_ event: NSEvent) {
+        replaying = true
+        defer { replaying = false }
+        if event.type == .keyUp { keyUp(with: event) }
+        else { keyDown(with: event) }
+    }
+}
+
+enum TerminalLayout {
+    case single, horizontal, vertical, grid
+
+    var capacity: Int {
+        switch self {
+        case .single: return 1
+        case .horizontal, .vertical: return 2
+        case .grid: return 4
+        }
+    }
+}
+
+@MainActor
+final class TerminalSession: ObservableObject, Identifiable, LocalProcessTerminalViewDelegate, TerminalViewDelegate {
+    enum State: Equatable {
+        case waiting, connecting, running, stopping, retrying(Int), finished(Int32?), stopped
+        var label: String {
+            switch self {
+            case .waiting: return "等待启动"
+            case .connecting: return "正在连接"
+            case .running: return "运行中"
+            case .retrying(let seconds): return "\(seconds) 秒后重连"
+            case .finished(let code): return code == 0 ? "已结束" : "连接中断"
+            case .stopping: return "正在断开"
+            case .stopped: return "已断开"
+            }
+        }
+        var canSend: Bool { self == .running }
+    }
+
+    let id = UUID()
+    let profile: ConnectionProfile?
+    let view: HarborTerminalView
+    let socket: String?
+    var onExit: (() -> Void)?
+    @Published private(set) var state: State = .waiting {
+        didSet { if oldValue.canSend && !state.canSend { onExit?() } }
+    }
+    @Published private(set) var currentPath: String?
+    var remoteFilePath = "."
+    @Published private(set) var failure: String?
+    @Published var fontSize: CGFloat = 13 {
+        didSet { view.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular) }
+    }
+
+    private let socketDirectory: String?
+    private let workingDirectory: String?
+    private let presetCommand: LaunchCommand?
+    private let label: String
+    private var monitor: Task<Void, Never>?
+    private var retries = 0
+    private var established = false
+    private var manualStop = false
+
+    var title: String { profile?.title ?? label }
+    var canSync: Bool {
+        state.canSend && (profile?.kind == .ssh || (profile == nil && presetCommand == nil))
+    }
+
+    var fileAccess: Bool {
+        (profile?.kind == .ssh || profile?.kind == .sftp) && state == .running && socket != nil
+    }
+
+    init(profile: ConnectionProfile? = nil, name: String = "本地终端", command: LaunchCommand? = nil, directory: String? = nil) {
+        self.profile = profile
+        label = name
+        presetCommand = command
+        workingDirectory = directory
+        if let profile, [.ssh, .sftp, .tunnel].contains(profile.kind) {
+            var template = Array("/tmp/harbor-XXXXXX".utf8CString)
+            let result = template.withUnsafeMutableBufferPointer { buffer in
+                mkdtemp(buffer.baseAddress!).map { String(cString: $0) }
+            }
+            socketDirectory = result
+            socket = result.map { $0 + "/ssh" }
+        } else {
+            socketDirectory = nil
+            socket = nil
+        }
+
+        view = HarborTerminalView(frame: CGRect(x: 0, y: 0, width: 800, height: 500),
+                                        font: .monospacedSystemFont(ofSize: 13, weight: .regular),
+                                        options: TerminalOptions(scrollback: 10_000, maximumOscBytes: 1_048_576))
+        view.highlightsAllSearchMatches = true
+        view.resolvesLinksAgainstShellDirectory = profile == nil && command == nil
+        view.processDelegate = self
+        view.terminalDelegate = self
+    }
+
+    deinit {
+        if let socketDirectory { try? FileManager.default.removeItem(atPath: socketDirectory) }
+    }
+
+    func start() {
+        guard state == .waiting else { return }
+        launch()
+    }
+
+    private func launch() {
+        monitor?.cancel()
+        established = false
+        manualStop = false
+        failure = nil
+        currentPath = nil
+        do {
+            let command: LaunchCommand
+            if let profile {
+                if [.ssh, .sftp, .tunnel].contains(profile.kind), socket == nil {
+                    throw ConnectionError.invalid("无法创建 SSH 连接需要的本地套接字。")
+                }
+                var display = ProcessInfo.processInfo.environment["DISPLAY"]
+                if profile.x11 && display?.isEmpty != false {
+                    let query = Process()
+                    let output = Pipe()
+                    query.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                    query.arguments = ["getenv", "DISPLAY"]
+                    query.standardOutput = output
+                    try query.run()
+                    query.waitUntilExit()
+                    display = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if display?.isEmpty == true { display = nil }
+                }
+                command = try profile.terminalCommand(socket: socket, display: display)
+            } else if let presetCommand {
+                command = presetCommand
+            } else {
+                let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+                command = LaunchCommand(shell, ["-l"])
+            }
+            var env = ProcessInfo.processInfo.environment.merging(command.environment) { _, new in new }
+            env["TERM"] = "xterm-256color"
+            env["COLORTERM"] = "truecolor"
+            env["TERM_PROGRAM"] = "dongbinShell"
+            env["PATH"] = ([env["PATH"]] .compactMap { $0 } + toolSearchPath).joined(separator: ":")
+            if env["LANG"]?.uppercased().contains("UTF-8") != true { env["LANG"] = "en_US.UTF-8" }
+            state = socket == nil ? .running : .connecting
+            view.startProcess(executable: command.executable, args: command.arguments,
+                              environment: env.map { "\($0.key)=\($0.value)" },
+                              currentDirectory: workingDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path)
+            if let socket {
+                monitor = Task { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(300))
+                        guard let self, !Task.isCancelled else { return }
+                        if FileManager.default.fileExists(atPath: socket) {
+                            self.state = .running
+                            self.established = true
+                            self.retries = 0
+                            return
+                        }
+                    }
+                }
+            }
+        } catch {
+            state = .finished(nil)
+            failure = error.localizedDescription
+        }
+    }
+
+    func stop() {
+        manualStop = true
+        monitor?.cancel()
+        state = view.process.running ? .stopping : .stopped
+        view.terminate()
+    }
+
+    func reconnect() {
+        switch state {
+        case .finished, .stopped, .retrying:
+            retries = 0
+            launch()
+        default: break
+        }
+    }
+
+    func focus() { view.window?.makeFirstResponder(view) }
+
+    func userCommand(_ command: String) {
+        guard state.canSend else { return }
+        view.send(source: view, data: (Array(command.utf8) + [13])[...])
+    }
+
+    func sftpCommand() throws -> LaunchCommand {
+        guard let profile, let socket, fileAccess else { throw FileChannelError.closed }
+        return profile.fileChannel(socket: socket)
+    }
+
+    func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
+    func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
+
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
+        guard let directory, let url = URL(string: directory), url.scheme == "file",
+              url.path.hasPrefix("/") else { return }
+        currentPath = url.path
+    }
+
+    func processFailedToStart(source: TerminalView, error: LocalProcessError) {
+        monitor?.cancel()
+        failure = "无法启动连接。\(error.localizedDescription)"
+        state = .finished(nil)
+    }
+
+    func processTerminated(source: TerminalView, exitCode: Int32?) {
+        monitor?.cancel()
+        if manualStop { state = .stopped; return }
+        if let socket, FileManager.default.fileExists(atPath: socket) {
+            _ = unlink(socket)
+        }
+        state = .finished(exitCode)
+        guard let profile, profile.autoReconnect,
+              (profile.kind == .ssh && profile.persistentShell) || profile.kind == .tunnel,
+              exitCode == 255, established || retries > 0 else { return }
+        retries += 1
+        guard retries <= 5 else {
+            failure = "自动重连已尝试 5 次。网络恢复后可以手动重连。"
+            return
+        }
+        let delay = min(30, 1 << retries)
+        state = .retrying(delay)
+        monitor = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self?.launch()
+        }
+    }
+
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+        view.sizeChanged(source: source, newCols: newCols, newRows: newRows)
+    }
+
+    func setTerminalTitle(source: TerminalView, title: String) {}
+    func send(source: TerminalView, data: ArraySlice<UInt8>) { view.send(source: source, data: data) }
+    func scrolled(source: TerminalView, position: Double) {}
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    func programStatusChanged(source: TerminalView, records: [TerminalProgramStatus]) {}
+    func selectionFinished(source: TerminalView) {}
+    func clipboardCopy(source: TerminalView, content: Data) {}
+    func clipboardRead(source: TerminalView) -> Data? { nil }
+    func kittyClipboardCapabilities(source: TerminalView) -> KittyClipboardCapabilities { [] }
+    func kittyClipboardAvailableMimeTypes(source: TerminalView, location: KittyClipboardLocation) -> [String]? { nil }
+    func kittyClipboardRead(source: TerminalView, location: KittyClipboardLocation, mimeType: String) -> KittyClipboardReadResult? { nil }
+    func kittyClipboardWrite(source: TerminalView, location: KittyClipboardLocation, content: KittyClipboardWriteContent) -> KittyClipboardWriteResult { .unsupported }
+    func kittyClipboardRequestPermission(source: TerminalView, request: KittyClipboardPermissionRequest) -> KittyClipboardPermissionResult { .deny }
+    func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
+        if profile != nil {
+            guard let url = URL(string: request.link), ["https", "http"].contains(url.scheme?.lowercased() ?? "") else { return }
+        }
+        view.requestOpenLink(source: source, request: request)
+    }
+}
+
+@MainActor
+final class Workspace: ObservableObject {
+    @Published private(set) var profiles: [ConnectionProfile] = []
+    @Published private(set) var sessions: [TerminalSession] = []
+    @Published var selected: UUID?
+    @Published private(set) var layout: TerminalLayout = .single
+    @Published private var paneIDs: [UUID] = []
+    @Published private(set) var syncIDs: Set<UUID> = []
+    private var keyMonitor: Any?
+    @Published var error: String?
+    @Published var edit: ConnectionProfile?
+    @Published var showsHome = true {
+        didSet { if showsHome && !syncIDs.isEmpty { stopSync() } }
+    }
+    @Published var showingFiles: Bool = UserDefaults.standard.object(forKey: "showsRemoteFiles") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showingFiles, forKey: "showsRemoteFiles") }
+    }
+    @Published var keepMacAwake = false {
+        didSet { updatePowerAssertion() }
+    }
+
+    let store: ProfileStore
+    private var powerAssertion: NSObjectProtocol?
+    private var externalProcesses: [Process] = []
+    private var launchHistory: [String]
+    private let workspaceKey = "last-opened-profiles"
+
+    var active: TerminalSession? { sessions.first { $0.id == selected } }
+    var visibleSession: TerminalSession? { showsHome ? nil : active }
+    var recentProfiles: [ConnectionProfile] {
+        var added = Set<String>()
+        let ids = sessions.reversed().compactMap { $0.profile?.id.uuidString } + launchHistory
+        return ids.filter { added.insert($0).inserted }.compactMap { id in
+            profiles.first { $0.id.uuidString == id }
+        }
+    }
+    var visiblePanes: [TerminalSession] {
+        if layout == .single { return visibleSession.map { [$0] } ?? [] }
+        return paneIDs.compactMap { id in sessions.first { $0.id == id } }
+    }
+
+    func runningTunnel(_ profile: ConnectionProfile) -> TerminalSession? {
+        sessions.last { $0.profile?.id == profile.id && $0.profile?.kind == .tunnel }
+    }
+
+    init() {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        store = ProfileStore(file: base.appendingPathComponent("Harbor/connections.json"))
+        launchHistory = UserDefaults.standard.stringArray(forKey: workspaceKey) ?? []
+        do { profiles = try store.load() } catch { self.error = error.localizedDescription }
+    }
+
+    func update(_ draft: ConnectionProfile) throws {
+        let profile = try draft.validated()
+        var list = profiles
+        if let index = list.firstIndex(where: { $0.id == profile.id }) { list[index] = profile }
+        else { list.append(profile) }
+        try store.save(list)
+        profiles = list
+    }
+
+    func merge(_ imported: [ConnectionProfile]) throws {
+        let existing = Set(profiles.map(\.id))
+        let merged = profiles + imported.filter { !existing.contains($0.id) }
+        try store.save(merged)
+        profiles = merged
+    }
+
+    func remove(_ profile: ConnectionProfile) throws {
+        let list = profiles.filter { $0.id != profile.id }
+        try store.save(list)
+        profiles = list
+    }
+
+    func openLocal(directory: String? = nil) {
+        add(TerminalSession(directory: directory))
+    }
+
+    func open(_ profile: ConnectionProfile) throws {
+        let profile = try profile.validated()
+        switch profile.kind {
+        case .tunnel:
+            if let session = runningTunnel(profile) {
+                switch session.state {
+                case .stopped, .finished:
+                    if session.profile != profile { close(session) }
+                    else { select(session.id); session.reconnect(); return }
+                default:
+                    select(session.id)
+                    session.reconnect()
+                    return
+                }
+            }
+            add(TerminalSession(profile: profile))
+        case .vnc:
+            guard let url = profile.vncURL(), NSWorkspace.shared.open(url) else {
+                throw ConnectionError.missingTool("无法打开 macOS 的屏幕共享。")
+            }
+        case .rdp, .xdmcp:
+            let command = try profile.terminalCommand()
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: command.executable)
+            process.arguments = command.arguments
+            try process.run()
+            externalProcesses.removeAll { !$0.isRunning }
+            externalProcesses.append(process)
+        default:
+            add(TerminalSession(profile: profile))
+        }
+    }
+
+    func openTool(_ executable: String, _ args: [String], title: String) {
+        add(TerminalSession(name: title, command: LaunchCommand(executable, args)))
+    }
+
+    private func add(_ session: TerminalSession, selectNew: Bool = true) {
+        let id = session.id
+        session.view.committedText = { [weak self] text in
+            self?.syncPeers(from: id).forEach { $0.view.send(txt: text) }
+        }
+        session.view.pastedText = { [weak self] text in
+            self?.syncPeers(from: id).forEach { $0.view.pasteText(text) }
+        }
+        session.onExit = { [weak self] in
+            guard let self, self.syncIDs.contains(id) else { return }
+            self.stopSync()
+        }
+        sessions.append(session)
+        if selectNew { select(id) }
+        session.start()
+        if let id = session.profile?.id, profiles.contains(where: { $0.id == id }) { saveWorkspace() }
+    }
+
+    func select(_ id: UUID) {
+        if !syncIDs.isEmpty && !syncIDs.contains(id) { stopSync() }
+        if layout != .single, !paneIDs.contains(id) {
+            if let selected, let index = paneIDs.firstIndex(of: selected) { paneIDs[index] = id }
+            else if paneIDs.count < layout.capacity { paneIDs.append(id) }
+        }
+        selected = id
+        showsHome = false
+    }
+
+    func setLayout(_ next: TerminalLayout) {
+        guard let active = visibleSession else { return }
+        stopSync()
+        guard next != .single else {
+            layout = .single
+            paneIDs = []
+            return
+        }
+        var ids = [active.id]
+        for id in paneIDs + sessions.reversed().map(\.id) where !ids.contains(id) && ids.count < next.capacity {
+            ids.append(id)
+        }
+        while ids.count < next.capacity {
+            let local = TerminalSession()
+            add(local, selectNew: false)
+            ids.append(local.id)
+        }
+        paneIDs = ids
+        layout = next
+    }
+
+    func setCompanion(_ id: UUID) {
+        guard let active = visibleSession, active.id != id else { return }
+        stopSync()
+        paneIDs = [active.id, id]
+        if layout != .vertical { layout = .horizontal }
+    }
+
+    func startSync(_ selectedIDs: Set<UUID>) {
+        let targets = sessions.filter { selectedIDs.contains($0.id) && $0.canSync }
+        guard (2...4).contains(targets.count), targets.count == selectedIDs.count else {
+            error = "请选择 2 到 4 个本地终端或已登录的 SSH 终端。"
+            return
+        }
+        stopSync()
+        paneIDs = targets.map(\.id)
+        layout = targets.count == 2 ? .horizontal : .grid
+        selected = selected.flatMap { selectedIDs.contains($0) ? $0 : nil } ?? targets[0].id
+        showsHome = false
+        syncIDs = selectedIDs
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            MainActor.assumeIsolated { self?.syncKey(event) }
+            return event
+        }
+    }
+
+    func stopSync() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
+        if !syncIDs.isEmpty { syncIDs.removeAll() }
+    }
+
+    private func syncPeers(from id: UUID) -> [TerminalSession] {
+        guard syncIDs.contains(id) else { return [] }
+        return sessions.filter { $0.id != id && syncIDs.contains($0.id) && $0.state.canSend }
+    }
+
+    private func syncKey(_ event: NSEvent) {
+        guard !event.modifierFlags.contains(.command),
+              let source = sessions.first(where: { event.window?.firstResponder === $0.view }),
+              syncIDs.contains(source.id), !source.view.hasMarkedText() else { return }
+        let characters = event.characters ?? ""
+        let peers = syncPeers(from: source.id)
+        // AppKit routes these editing keys to the first responder, even when another pane replays the event.
+        let bytes: [UInt8]?
+        switch event.keyCode {
+        case 36, 76: bytes = [13] // Return and keypad Enter
+        case 48: bytes = event.modifierFlags.contains(.shift) ? [27, 91, 90] : [9]
+        case 51: bytes = [127] // Backspace
+        case 53: bytes = [27] // Escape
+        default:
+            bytes = event.modifierFlags.contains(.control)
+                && !characters.isEmpty && characters.unicodeScalars.allSatisfy { $0.value < 32 || $0.value == 127 }
+                ? Array(characters.utf8) : nil
+        }
+        if let bytes {
+            if event.type == .keyDown {
+                source.view.forwardedKeyTime = event.timestamp
+                peers.forEach { $0.view.send(bytes) }
+            }
+            return
+        }
+        if characters.unicodeScalars.contains(where: { (0xf700...0xf8ff).contains($0.value) }) {
+            if event.type == .keyDown { source.view.forwardedKeyTime = event.timestamp }
+            peers.forEach { $0.view.replay(event) }
+        } else if event.type == .keyDown, !source.view.keyboardModes.kittyFlags.isEmpty,
+                  !characters.isEmpty, !event.modifierFlags.contains(.option) {
+            source.view.forwardedKeyTime = event.timestamp
+            peers.forEach { $0.view.send(txt: characters) }
+        }
+    }
+
+    func close(_ session: TerminalSession) {
+        guard let index = sessions.firstIndex(where: { $0.id == session.id }) else { return }
+        if syncIDs.contains(session.id) { stopSync() }
+        sessions.remove(at: index)
+        session.stop()
+        paneIDs.removeAll { $0 == session.id }
+        if selected == session.id {
+            selected = paneIDs.first ?? (sessions.isEmpty ? nil : sessions[min(index, sessions.count - 1)].id)
+        }
+        if paneIDs.count < 2 { layout = .single; paneIDs = [] }
+        if sessions.isEmpty { showsHome = true }
+        if let id = session.profile?.id, profiles.contains(where: { $0.id == id }) { saveWorkspace() }
+    }
+
+    func restore() {
+        let current = Set(sessions.compactMap { $0.profile?.id.uuidString })
+        for id in launchHistory where !current.contains(id) {
+            guard let profile = profiles.first(where: { $0.id.uuidString == id }) else { continue }
+            do { try open(profile) } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    func shutdown() {
+        stopSync()
+        sessions.forEach { $0.stop() }
+        externalProcesses.filter(\.isRunning).forEach { $0.terminate() }
+        if let powerAssertion { ProcessInfo.processInfo.endActivity(powerAssertion) }
+    }
+
+    private func saveWorkspace() {
+        let saved = Set(profiles.map(\.id))
+        let ids = sessions.compactMap { $0.profile?.id }.filter(saved.contains).map(\.uuidString)
+        UserDefaults.standard.set(ids, forKey: workspaceKey)
+    }
+
+    private func updatePowerAssertion() {
+        if keepMacAwake {
+            powerAssertion = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "保持远程连接")
+        } else if let powerAssertion {
+            ProcessInfo.processInfo.endActivity(powerAssertion)
+            self.powerAssertion = nil
+        }
+    }
+}
