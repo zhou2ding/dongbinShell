@@ -8,6 +8,7 @@ let package = Package(
     dependencies: [.package(url: "https://github.com/migueldeicaza/SwiftTerm.git", exact: "1.99.4")],
     targets: [
         .target(name: "RemoteCore"),
+        .executableTarget(name: "SSHAskPass", dependencies: ["RemoteCore"]),
         .executableTarget(name: "Harbor", dependencies: ["RemoteCore", "SwiftTerm"])
     ],
     swiftLanguageModes: [.v5]

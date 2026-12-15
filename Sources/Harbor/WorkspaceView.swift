@@ -436,11 +436,7 @@ private struct ConnectionsDock: View {
             Button("在新标签中打开") { open(profile) }
             if profile.kind == .ssh {
                 Button("用相同设置打开 SFTP") {
-                    var files = profile
-                    files.id = UUID()
-                    files.kind = .sftp
-                    files.name = "\(profile.title) · SFTP"
-                    open(files)
+                    workspace.openFiles(for: profile)
                 }
             }
             Button("编辑连接…") { workspace.edit = profile }

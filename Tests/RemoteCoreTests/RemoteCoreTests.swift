@@ -104,6 +104,40 @@ private func sftpEditsTextAndChecksOriginalBeforeReplacing() throws {
     try expect(client.list(directory.path).map(\.name) == [file.lastPathComponent])
 }
 
+private func savedPasswordsStayLocal() throws {
+    let dir = try scratchDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let db = PasswordStore(file: dir.appendingPathComponent("Private/passwords.sqlite3"))
+    let store = ProfileStore(file: dir.appendingPathComponent("connections.json"))
+    var profile = ConnectionProfile()
+    profile.host = "example.net"
+    profile.username = "user"
+    let secret = "  測試' $ &  "
+    try expect(!db.contains(profile))
+    try db.save(profile, password: secret) { try store.save([profile]) }
+    let attrs = try FileManager.default.attributesOfItem(atPath: db.file.path)
+    try expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+    try expect(!String(contentsOf: store.file, encoding: .utf8).contains(secret))
+    try expect(db.password(id: profile.id, scope: profile.passwordScope) == secret)
+    var changed = profile
+    changed.host = "another.example.net"
+    try expect(!db.contains(changed))
+    changed = profile
+    changed.username = "other"
+    try expect(!db.contains(changed))
+    changed = profile
+    changed.port = 2222
+    try expect(!db.contains(changed))
+    try expectFailure(ConnectionError.self) {
+        try db.save(profile, password: "replacement") { throw ConnectionError.invalid("模拟保存失败") }
+    }
+    try expect(db.password(id: profile.id, scope: profile.passwordScope) == secret)
+    try db.save(profile, password: "updated") {}
+    try expect(db.password(id: profile.id, scope: profile.passwordScope) == "updated")
+    try db.save(profile, password: nil) {}
+    try expect(!db.contains(profile))
+}
+
 private func scratchDirectory() throws -> URL {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("HarborTests-\(UUID())")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -130,8 +164,9 @@ private enum Check {
         try sshCommandsPreserveOpenSSHConfigAndKeepalive()
         try forwardingDefaultsToLoopbackAndRejectsInvalidTargets()
         try profileStoreRoundTripsAndRejectsDuplicates()
+        try savedPasswordsStayLocal()
         try sftpListsAndTransfersPipelinedBytesWithoutOverwriting()
         try sftpEditsTextAndChecksOriginalBeforeReplacing()
-        print("PASS: SSH options, loopback forwarding, profiles, SFTP integrity, edit write-back, mode/BOM preservation, and conflicting edits.")
+        print("PASS: local password storage, SSH options, loopback forwarding, profiles, SFTP integrity, edit write-back, mode/BOM preservation, and conflicting edits.")
     }
 }

@@ -78,6 +78,7 @@ final class TerminalSession: ObservableObject, Identifiable, LocalProcessTermina
     }
 
     private let socketDirectory: String?
+    private let passwordSource: ConnectionProfile?
     private let workingDirectory: String?
     private let presetCommand: LaunchCommand?
     private let label: String
@@ -95,8 +96,9 @@ final class TerminalSession: ObservableObject, Identifiable, LocalProcessTermina
         (profile?.kind == .ssh || profile?.kind == .sftp) && state == .running && socket != nil
     }
 
-    init(profile: ConnectionProfile? = nil, name: String = "本地终端", command: LaunchCommand? = nil, directory: String? = nil) {
+    init(profile: ConnectionProfile? = nil, passwordSource: ConnectionProfile? = nil, name: String = "本地终端", command: LaunchCommand? = nil, directory: String? = nil) {
         self.profile = profile
+        self.passwordSource = passwordSource ?? profile
         label = name
         presetCommand = command
         workingDirectory = directory
@@ -137,7 +139,7 @@ final class TerminalSession: ObservableObject, Identifiable, LocalProcessTermina
         failure = nil
         currentPath = nil
         do {
-            let command: LaunchCommand
+            var command: LaunchCommand
             if let profile {
                 if [.ssh, .sftp, .tunnel].contains(profile.kind), socket == nil {
                     throw ConnectionError.invalid("无法创建 SSH 连接需要的本地套接字。")
@@ -156,6 +158,10 @@ final class TerminalSession: ObservableObject, Identifiable, LocalProcessTermina
                     if display?.isEmpty == true { display = nil }
                 }
                 command = try profile.terminalCommand(socket: socket, display: display)
+                if let socketDirectory, let passwordSource, try PasswordStore.local.contains(passwordSource) {
+                    let helper = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("SSHAskPass")
+                    command = try command.withSavedPassword(for: passwordSource, helper: helper, directory: socketDirectory)
+                }
             } else if let presetCommand {
                 command = presetCommand
             } else {
@@ -336,12 +342,12 @@ final class Workspace: ObservableObject {
         do { profiles = try store.load() } catch { self.error = error.localizedDescription }
     }
 
-    func update(_ draft: ConnectionProfile) throws {
+    func update(_ draft: ConnectionProfile, password: String?) throws {
         let profile = try draft.validated()
         var list = profiles
         if let index = list.firstIndex(where: { $0.id == profile.id }) { list[index] = profile }
         else { list.append(profile) }
-        try store.save(list)
+        try PasswordStore.local.save(profile, password: password) { try store.save(list) }
         profiles = list
     }
 
@@ -354,7 +360,7 @@ final class Workspace: ObservableObject {
 
     func remove(_ profile: ConnectionProfile) throws {
         let list = profiles.filter { $0.id != profile.id }
-        try store.save(list)
+        try PasswordStore.local.save(profile, password: nil) { try store.save(list) }
         profiles = list
     }
 
@@ -393,6 +399,14 @@ final class Workspace: ObservableObject {
         default:
             add(TerminalSession(profile: profile))
         }
+    }
+
+    func openFiles(for profile: ConnectionProfile) {
+        var files = profile
+        files.id = UUID()
+        files.kind = .sftp
+        files.name = "\(profile.title) · SFTP"
+        add(TerminalSession(profile: files, passwordSource: profile))
     }
 
     func openTool(_ executable: String, _ args: [String], title: String) {

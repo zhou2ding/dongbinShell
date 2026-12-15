@@ -11,6 +11,9 @@ struct ConnectionForm: View {
     @ViewState private var error: String?
     @ViewState private var port = ""
     @ViewState private var ready = false
+    @ViewState private var password = ""
+    @ViewState private var rememberPassword = false
+    @ViewState private var savedScope: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -41,6 +44,15 @@ struct ConnectionForm: View {
                 }
                 if draft.kind.usesSSHOptions {
                     Section("SSH 设置") {
+                        if draft.supportsPassword {
+                            Toggle("记住密码", isOn: $rememberPassword)
+                            if rememberPassword {
+                                SecureField("登录密码", text: $password,
+                                            prompt: Text(savedScope == nil ? "请输入 SSH 密码" : "已保存，输入新密码可替换"))
+                                Text("密码仅保存在本机应用数据库中，未加密。取消勾选并保存即可清除。")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                         HStack {
                             TextField("私钥", text: $draft.identityFile, prompt: Text("使用 SSH 配置或 SSH agent"))
                             Button("选择文件…", action: chooseKey)
@@ -102,6 +114,12 @@ struct ConnectionForm: View {
         .onAppear {
             guard !ready else { return }
             port = draft.port.map(String.init) ?? ""
+            do {
+                if try PasswordStore.local.contains(draft) {
+                    savedScope = draft.passwordScope
+                    rememberPassword = true
+                }
+            } catch { self.error = error.localizedDescription }
             ready = true
         }
         .onChange(of: draft.kind) { _, _ in port = ""; error = nil }
@@ -165,7 +183,20 @@ struct ConnectionForm: View {
                 draft.port = value
             }
             let profile = try draft.validated()
-            try workspace.update(profile)
+            var value: String?
+            if profile.supportsPassword && rememberPassword {
+                if !password.isEmpty {
+                    value = password
+                } else if savedScope == profile.passwordScope {
+                    value = try PasswordStore.local.password(id: profile.id, scope: profile.passwordScope)
+                }
+                guard value != nil else {
+                    throw ConnectionError.invalid("请填写当前账号的 SSH 密码，或取消勾选「记住密码」。")
+                }
+            }
+            try workspace.update(profile, password: value)
+            savedScope = value == nil ? nil : profile.passwordScope
+            password = ""
             if connect {
                 if let onConnect { try onConnect(profile) }
                 else { try workspace.open(profile) }
