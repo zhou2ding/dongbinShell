@@ -39,6 +39,7 @@ struct WorkspaceView: View {
                 }
             }
         }
+        .background(TabShortcuts(workspace: workspace))
         .background(Surface.terminal)
         .foregroundStyle(Surface.text)
         .tint(Surface.accent)
@@ -150,6 +151,11 @@ struct WorkspaceView: View {
                 Button("导出连接…") { showingSettings = false; exportProfiles() }
                     .disabled(workspace.profiles.isEmpty)
             }
+            Button(workspace.checkingUpdates ? "正在检查更新…" : "检查更新…") {
+                showingSettings = false
+                workspace.checkForUpdates()
+            }
+            .disabled(workspace.checkingUpdates)
             Button("恢复上次连接") { showingSettings = false; workspace.restore() }
         }
         .padding(14)
@@ -239,7 +245,7 @@ struct WorkspaceView: View {
                     }
                 }
                 .scrollIndicators(.hidden)
-                .onChange(of: workspace.selected) { _, id in
+                .onChange(of: workspace.visibleSession?.id) { _, id in
                     if let id { reader.scrollTo(id) }
                 }
             }

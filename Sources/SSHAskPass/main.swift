@@ -13,7 +13,7 @@ if mode == "none" {
 }
 
 if mode == nil, env["DONG_DEFAULT_SSH_PID"] == String(getppid()),
-   prompt.hasSuffix("'s password: ") && prompt.contains("@"),
+   PasswordStore.isLoginPrompt(prompt),
    let rawID = env["DONG_PROFILE"], let id = UUID(uuidString: rawID),
    let scope = env["DONG_SCOPE"], let marker = env["DONG_ATTEMPT"] {
     // Use the saved password once per SSH process. A retry always goes to the user.

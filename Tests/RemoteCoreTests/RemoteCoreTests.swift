@@ -104,6 +104,17 @@ private func sftpEditsTextAndChecksOriginalBeforeReplacing() throws {
     try expect(client.list(directory.path).map(\.name) == [file.lastPathComponent])
 }
 
+private func sshLoginPrompts() throws {
+    try expect(PasswordStore.isLoginPrompt("root@host's password: "))
+    try expect(PasswordStore.isLoginPrompt("(root@192.0.2.1) Password: "))
+    try expect(PasswordStore.isLoginPrompt("(user@2001:db8::1) password:"))
+    for prompt in ["(root@host) Verification code: ", "(root@host) One-time password: ",
+                   "(root@host) New password: ", "Enter passphrase for key '/tmp/id': ",
+                   "Password: ", "(root@host) Password: \nOTP: ", "Continue (yes/no)? "] {
+        try expect(!PasswordStore.isLoginPrompt(prompt))
+    }
+}
+
 private func savedPasswordsStayLocal() throws {
     let dir = try scratchDirectory()
     defer { try? FileManager.default.removeItem(at: dir) }
@@ -158,15 +169,32 @@ private func expectFailure<Failure: Error>(_ failure: Failure.Type, line: UInt =
     throw CheckFailure(description: "Expected \(failure) at line \(line)")
 }
 
+private func releaseComparison() throws {
+    func release(_ tag: String, draft: Bool = false, preview: Bool = false) throws -> Release {
+        let json = #"{"tag_name":"\#(tag)","draft":\#(draft),"prerelease":\#(preview)}"#
+        return try JSONDecoder().decode(Release.self, from: Data(json.utf8))
+    }
+    try expect(try release("v1.0.10").compare(to: "1.0.3") == .orderedDescending)
+    try expect(try release("1.0.3").compare(to: "1.0.3") == .orderedSame)
+    try expect(try release("v1.0.1").compare(to: "1.0.3") == .orderedAscending)
+    try expect(try release("v2.0.0").compare(to: "1.10.9") == .orderedDescending)
+    for invalid in try [release("v1.0.4-rc1"), release("v1..4"), release("v2.0.0", draft: true),
+                        release("v2.0.0", preview: true), release("v1.0.4/other")] {
+        try expectFailure(URLError.self) { _ = try invalid.compare(to: "1.0.3") }
+    }
+}
+
 @main
 private enum Check {
     static func main() throws {
+        try releaseComparison()
         try sshCommandsPreserveOpenSSHConfigAndKeepalive()
         try forwardingDefaultsToLoopbackAndRejectsInvalidTargets()
         try profileStoreRoundTripsAndRejectsDuplicates()
+        try sshLoginPrompts()
         try savedPasswordsStayLocal()
         try sftpListsAndTransfersPipelinedBytesWithoutOverwriting()
         try sftpEditsTextAndChecksOriginalBeforeReplacing()
-        print("PASS: local password storage, SSH options, loopback forwarding, profiles, SFTP integrity, edit write-back, mode/BOM preservation, and conflicting edits.")
+        print("PASS: release comparison, local password storage, SSH options, loopback forwarding, profiles, SFTP integrity, edit write-back, mode/BOM preservation, and conflicting edits.")
     }
 }

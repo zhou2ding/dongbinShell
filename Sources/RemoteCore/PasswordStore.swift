@@ -13,6 +13,15 @@ extension ConnectionProfile {
 }
 
 public struct PasswordStore {
+    // OpenSSH formats password and keyboard-interactive prompts differently.
+    // Only accept the entire login prompt, never an arbitrary challenge containing "password".
+    public static func isLoginPrompt(_ prompt: String) -> Bool {
+        let standard = #/[^\s@()]+@[^\s@()]+'s password:[ \t]*/#
+        let interactive = #/\([^\s@()]+@[^\s@()]+\)[ \t]+password:[ \t]*/#
+        return prompt.wholeMatch(of: standard.ignoresCase()) != nil ||
+            prompt.wholeMatch(of: interactive.ignoresCase()) != nil
+    }
+
     public let file: URL
 
     public init(file: URL) {

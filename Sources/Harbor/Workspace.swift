@@ -299,6 +299,7 @@ final class Workspace: ObservableObject {
     @Published private var paneIDs: [UUID] = []
     @Published private(set) var syncIDs: Set<UUID> = []
     private var keyMonitor: Any?
+    @Published var checkingUpdates = false
     @Published var error: String?
     @Published var edit: ConnectionProfile?
     @Published var showsHome = true {
@@ -499,6 +500,7 @@ final class Workspace: ObservableObject {
 
     private func syncKey(_ event: NSEvent) {
         guard !event.modifierFlags.contains(.command),
+              !(event.keyCode == 48 && event.modifierFlags.contains(.control)),
               let source = sessions.first(where: { event.window?.firstResponder === $0.view }),
               syncIDs.contains(source.id), !source.view.hasMarkedText() else { return }
         let characters = event.characters ?? ""

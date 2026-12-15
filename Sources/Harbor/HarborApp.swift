@@ -20,6 +20,10 @@ struct HarborApp: App {
         }
         .defaultSize(width: 1140, height: 726)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button(workspace.checkingUpdates ? "正在检查更新…" : "检查更新…", action: workspace.checkForUpdates)
+                    .disabled(workspace.checkingUpdates)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("新建连接…") { workspace.edit = ConnectionProfile() }
                     .keyboardShortcut("n", modifiers: .command)
@@ -38,9 +42,21 @@ struct HarborApp: App {
                 }
                 .keyboardShortcut("f", modifiers: .command)
                 .disabled(workspace.visibleSession == nil)
-                Button("关闭标签") { if let session = workspace.visibleSession { workspace.close(session) } }
-                    .keyboardShortcut("w", modifiers: [.command, .shift])
+                Button("关闭标签    ⌘W") { if let session = workspace.visibleSession { workspace.close(session) } }
                     .disabled(workspace.visibleSession == nil)
+                Divider()
+                Button("上一个标签    ⌃⇧Tab") { workspace.cycleTab(-1) }
+                    .disabled(workspace.sessions.isEmpty)
+                Button("下一个标签    ⌃Tab") { workspace.cycleTab(1) }
+                    .disabled(workspace.sessions.isEmpty)
+                Menu("跳转到标签") {
+                    ForEach(1...9, id: \.self) { digit in
+                        Button(digit == 9 ? "最后一个标签    ⌘9" : "第 \(digit) 个标签    ⌘\(digit)") {
+                            workspace.jumpToTab(digit)
+                        }
+                        .disabled(workspace.sessions.count < (digit == 9 ? 1 : digit))
+                    }
+                }
                 Divider()
                 Button("左右分屏") { workspace.setLayout(.horizontal) }
                     .keyboardShortcut("d", modifiers: .command)
