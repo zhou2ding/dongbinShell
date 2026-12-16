@@ -1,13 +1,33 @@
 import Foundation
 
+/// An insertion point is defined after taking out the dragged item, in either direction.
+public enum Insertion<Key: Equatable>: Equatable {
+    case before(Key), after(Key), end
+
+    func inserting(_ item: Key, into items: [Key]) -> [Key]? {
+        var result = items.filter { $0 != item }
+        switch self {
+        case .before(let anchor), .after(let anchor):
+            guard let index = result.firstIndex(of: anchor) else { return nil }
+            result.insert(item, at: self == .before(anchor) ? index : index + 1)
+        case .end:
+            result.append(item)
+        }
+        return result
+    }
+}
+
 /// The empty path is the permanent destination for ungrouped connections.
 public struct ConnectionFolders: Equatable, Sendable {
     public static let defaultName = "已保存的连接"
     public private(set) var paths: Set<String> = [""]
+    public private(set) var manualOrder: [String] = []
     public var collapsed: Set<String> = []
 
-    public init(profiles: [ConnectionProfile] = [], extra: [String] = []) {
+    public init(profiles: [ConnectionProfile] = [], extra: [String] = [], order: [String] = []) {
         for path in extra + profiles.map(\.group) { include(path) }
+        var seen = Set<String>()
+        manualOrder = order.filter { paths.contains($0) && seen.insert($0).inserted }
     }
 
     public static func canonical(_ path: String) -> String {
@@ -60,11 +80,17 @@ public struct ConnectionFolders: Equatable, Sendable {
     public mutating func rename(_ path: String, to name: String, profiles: inout [ConnectionProfile]) throws {
         guard !path.isEmpty, paths.contains(path) else { throw ConnectionError.invalid("无法重命名此文件夹。") }
         let new = try destination(parent: Self.parent(path), name: name, replacing: path)
+        remapSubtree(path, to: new, profiles: &profiles)
+    }
+
+    private mutating func remapSubtree(_ path: String, to new: String, profiles: inout [ConnectionProfile]) {
+        guard path != new else { return }
         func remap(_ value: String) -> String {
             value == path || value.hasPrefix(path + "/") ? new + value.dropFirst(path.count) : value
         }
         paths = Set(paths.map(remap))
         collapsed = Set(collapsed.map(remap))
+        manualOrder = manualOrder.map(remap)
         for i in profiles.indices { profiles[i].group = remap(profiles[i].group) }
     }
 
@@ -72,6 +98,7 @@ public struct ConnectionFolders: Equatable, Sendable {
         guard !path.isEmpty, paths.contains(path) else { return }
         let removed = paths.filter { $0 == path || $0.hasPrefix(path + "/") }
         paths.subtract(removed)
+        manualOrder.removeAll(where: removed.contains)
         collapsed.subtract(removed)
         for i in profiles.indices where removed.contains(profiles[i].group) {
             profiles[i].group = ""
@@ -87,13 +114,33 @@ public struct ConnectionFolders: Equatable, Sendable {
         reveal(path)
     }
 
+    public func canMoveFolder(_ path: String, to parent: String) -> Bool {
+        guard paths.contains(path), paths.contains(parent) else { return false }
+        if path.isEmpty { return parent.isEmpty }
+        return parent != path && !parent.hasPrefix(path + "/")
+    }
+
+    public mutating func moveFolder(_ path: String, to parent: String, at position: Insertion<String>,
+                                    profiles: inout [ConnectionProfile]) throws {
+        guard canMoveFolder(path, to: parent) else { return }
+        let siblings = ordered.filter { Self.parent($0) == parent }
+        guard let next = position.inserting(path, into: siblings), next != siblings else { return }
+        let new = path.isEmpty ? "" : try destination(parent: parent, name: Self.label(path), replacing: path)
+        manualOrder.removeAll { $0 == path || Self.parent($0) == parent }
+        manualOrder += next
+        remapSubtree(path, to: new, profiles: &profiles)
+        if !parent.isEmpty { reveal(parent) }
+    }
+
     public var ordered: [String] {
-        let children = Dictionary(grouping: paths.filter { !$0.isEmpty }, by: Self.parent)
-        var pending = [""]
+        let remaining = paths.subtracting(manualOrder).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let children = Dictionary(grouping: manualOrder + remaining, by: Self.parent)
+        // The default group is a top-level sibling, never its own parent.
+        var pending = Array((children[""] ?? []).reversed())
         var result = [String]()
         while let next = pending.popLast() {
             result.append(next)
-            pending += (children[next] ?? []).sorted { $0.localizedStandardCompare($1) == .orderedDescending }
+            if !next.isEmpty, let nested = children[next] { pending += nested.reversed() }
         }
         return result
     }
@@ -105,5 +152,33 @@ public struct ConnectionFolders: Equatable, Sendable {
             parent = Self.parent(parent)
         }
         return true
+    }
+}
+
+/// A profile's ID survives edits and folder renames. Unsorted groups keep their original name ordering.
+public struct ConnectionOrder {
+    public private(set) var ids: [UUID]
+
+    public init(saved: [UUID] = []) {
+        var seen = Set<UUID>()
+        ids = saved.filter { seen.insert($0).inserted }
+    }
+
+    public func sorted(_ profiles: [ConnectionProfile]) -> [ConnectionProfile] {
+        let ranks = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+        return profiles.sorted {
+            let a = ranks[$0.id] ?? .max
+            let b = ranks[$1.id] ?? .max
+            if a != b { return a < b }
+            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+        }
+    }
+
+    public mutating func place(_ id: UUID, at position: Insertion<UUID>, in profiles: [ConnectionProfile]) {
+        guard let group = profiles.first(where: { $0.id == id })?.group else { return }
+        let current = sorted(profiles.filter { $0.group == group }).map(\.id)
+        guard let siblings = position.inserting(id, into: current) else { return }
+        let others = Set(profiles.lazy.filter { $0.group != group }.map(\.id))
+        ids = ids.filter(others.contains) + siblings
     }
 }

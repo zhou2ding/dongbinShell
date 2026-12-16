@@ -5,10 +5,16 @@ import SwiftUI
 
 @MainActor
 final class HarborTerminalView: LocalProcessTerminalView {
+    var paneClicked: (() -> Void)?
     var committedText: ((String) -> Void)?
     var pastedText: ((String) -> Void)?
     var forwardedKeyTime: TimeInterval?
     private var replaying = false
+
+    override func mouseDown(with event: NSEvent) {
+        paneClicked?()
+        super.mouseDown(with: event)
+    }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
         super.insertText(string, replacementRange: replacementRange)
@@ -73,8 +79,13 @@ final class TerminalSession: ObservableObject, Identifiable, LocalProcessTermina
     @Published private(set) var currentPath: String?
     var remoteFilePath = "."
     @Published private(set) var failure: String?
-    @Published var fontSize: CGFloat = 13 {
-        didSet { view.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular) }
+    private(set) var followsDefaultFont = true
+
+    func applyFontSize(_ points: Int, followDefault: Bool) {
+        followsDefaultFont = followDefault
+        if view.font.pointSize != CGFloat(points) {
+            view.font = .monospacedSystemFont(ofSize: CGFloat(points), weight: .regular)
+        }
     }
 
     private let socketDirectory: String?
@@ -110,7 +121,7 @@ final class TerminalSession: ObservableObject, Identifiable, LocalProcessTermina
         (profile?.kind == .ssh || profile?.kind == .sftp) && state == .running && socket != nil
     }
 
-    init(profile: ConnectionProfile? = nil, passwordSource: ConnectionProfile? = nil, name: String = "本地终端", command: LaunchCommand? = nil, directory: String? = nil) {
+    init(fontSize: Int, profile: ConnectionProfile? = nil, passwordSource: ConnectionProfile? = nil, name: String = "本地终端", command: LaunchCommand? = nil, directory: String? = nil) {
         self.profile = profile
         self.passwordSource = passwordSource ?? profile
         label = name
@@ -129,7 +140,7 @@ final class TerminalSession: ObservableObject, Identifiable, LocalProcessTermina
         }
 
         view = HarborTerminalView(frame: CGRect(x: 0, y: 0, width: 800, height: 500),
-                                        font: .monospacedSystemFont(ofSize: 13, weight: .regular),
+                                        font: .monospacedSystemFont(ofSize: CGFloat(fontSize), weight: .regular),
                                         options: TerminalOptions(scrollback: 10_000, maximumOscBytes: 1_048_576))
         view.highlightsAllSearchMatches = true
         view.resolvesLinksAgainstShellDirectory = (profile == nil || profile?.kind == .local) && command == nil
@@ -308,6 +319,53 @@ final class TerminalSession: ObservableObject, Identifiable, LocalProcessTermina
 
 @MainActor
 final class Workspace: ObservableObject {
+    weak var window: NSWindow?
+    private var resetWindowFrame: NSRect?
+    private var waitingForWindowedMode = false
+
+    func didExitFullScreen(_ notification: Notification) {
+        guard waitingForWindowedMode, notification.object as? NSWindow === window else { return }
+        restoreWindowSize()
+    }
+
+    func restoreWindowSize() {
+        guard let window, let screen = window.screen else { return }
+        waitingForWindowedMode = window.styleMask.contains(.fullScreen)
+        guard !waitingForWindowedMode else { return }
+        let area = screen.visibleFrame
+        let width = min(HarborApp.workspaceSize.width, area.width)
+        let height = min(HarborApp.workspaceSize.height, area.height)
+        let x = min(max(window.frame.minX, area.minX), area.maxX - width)
+        let y = min(max(window.frame.maxY - height, area.minY), area.maxY - height)
+        window.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+        resetWindowFrame = window.frame
+    }
+
+    static let fontRange = 9...28
+    @Published var terminalFontSize: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "terminalFontSize")
+        return Workspace.fontRange.contains(saved) ? saved : 15
+    }() {
+        didSet {
+            UserDefaults.standard.set(terminalFontSize, forKey: "terminalFontSize")
+            for session in sessions where session.followsDefaultFont {
+                session.applyFontSize(terminalFontSize, followDefault: true)
+            }
+        }
+    }
+
+    func zoomTerminal(by delta: Int) {
+        guard let session = visibleSession else { return }
+        let size = Int(session.view.font.pointSize) + delta
+        guard Self.fontRange.contains(size) else { return }
+        session.applyFontSize(size, followDefault: size == terminalFontSize)
+    }
+
+    func resetTerminalFont() {
+        visibleSession?.applyFontSize(terminalFontSize, followDefault: true)
+    }
+
+    @Published private(set) var connectionOrder = ConnectionOrder()
     @Published private(set) var folders = ConnectionFolders()
     @Published private(set) var profiles: [ConnectionProfile] = []
     @Published private(set) var sessions: [TerminalSession] = []
@@ -334,6 +392,8 @@ final class Workspace: ObservableObject {
     private var externalProcesses: [Process] = []
     private var launchHistory: [String]
     private let folderKey = "connection-folder-paths"
+    private let connectionOrderKey = "connection-display-order"
+    private let orderKey = "connection-folder-order"
     private let collapsedKey = "collapsed-connection-folders"
     private let workspaceKey = "last-opened-profiles"
 
@@ -361,7 +421,11 @@ final class Workspace: ObservableObject {
         launchHistory = UserDefaults.standard.stringArray(forKey: workspaceKey) ?? []
         do {
             profiles = try store.load()
-            folders = ConnectionFolders(profiles: profiles, extra: UserDefaults.standard.stringArray(forKey: folderKey) ?? [])
+            let saved = UserDefaults.standard.stringArray(forKey: connectionOrderKey) ?? []
+            connectionOrder = ConnectionOrder(saved: saved.compactMap(UUID.init(uuidString:)))
+            folders = ConnectionFolders(profiles: profiles,
+                                        extra: UserDefaults.standard.stringArray(forKey: folderKey) ?? [],
+                                        order: UserDefaults.standard.stringArray(forKey: orderKey) ?? [])
             folders.collapsed = Set(UserDefaults.standard.stringArray(forKey: collapsedKey) ?? []).intersection(folders.paths)
         } catch { self.error = error.localizedDescription }
     }
@@ -374,7 +438,14 @@ final class Workspace: ObservableObject {
     private func rememberFolders(_ next: ConnectionFolders) {
         folders = next
         UserDefaults.standard.set(Array(next.paths), forKey: folderKey)
+        UserDefaults.standard.set(next.manualOrder, forKey: orderKey)
         UserDefaults.standard.set(Array(next.collapsed), forKey: collapsedKey)
+    }
+
+    func moveFolder(_ path: String, to parent: String, at position: Insertion<String>) {
+        do {
+            try editFolders { try $0.moveFolder(path, to: parent, at: position, profiles: &$1) }
+        } catch { self.error = error.localizedDescription }
     }
 
     func editFolders(_ change: (inout ConnectionFolders, inout [ConnectionProfile]) throws -> Void) throws {
@@ -389,15 +460,14 @@ final class Workspace: ObservableObject {
         rememberFolders(next)
     }
 
-    @discardableResult
-    func moveConnection(_ id: UUID, to path: String) -> Bool {
+    func moveConnection(_ id: UUID, to path: String, at position: Insertion<UUID> = .end) {
         do {
-            try editFolders { try $0.move(id, to: path, profiles: &$1) }
-            return true
-        } catch {
-            self.error = error.localizedDescription
-            return false
-        }
+            if profiles.first(where: { $0.id == id })?.group != path {
+                try editFolders { try $0.move(id, to: path, profiles: &$1) }
+            }
+            connectionOrder.place(id, at: position, in: profiles)
+            UserDefaults.standard.set(connectionOrder.ids.map(\.uuidString), forKey: connectionOrderKey)
+        } catch { self.error = error.localizedDescription }
     }
 
     func update(_ draft: ConnectionProfile, password: String?) throws {
@@ -439,7 +509,7 @@ final class Workspace: ObservableObject {
     }
 
     func openLocal(directory: String? = nil) {
-        add(TerminalSession(directory: directory))
+        add(TerminalSession(fontSize: terminalFontSize, directory: directory))
     }
 
     func open(_ profile: ConnectionProfile) throws {
@@ -457,7 +527,7 @@ final class Workspace: ObservableObject {
                     return
                 }
             }
-            add(TerminalSession(profile: profile))
+            add(TerminalSession(fontSize: terminalFontSize, profile: profile))
         case .vnc:
             guard let url = profile.vncURL(), NSWorkspace.shared.open(url) else {
                 throw ConnectionError.missingTool("无法打开 macOS 的屏幕共享。")
@@ -471,7 +541,7 @@ final class Workspace: ObservableObject {
             externalProcesses.removeAll { !$0.isRunning }
             externalProcesses.append(process)
         default:
-            add(TerminalSession(profile: profile))
+            add(TerminalSession(fontSize: terminalFontSize, profile: profile))
         }
     }
 
@@ -480,15 +550,19 @@ final class Workspace: ObservableObject {
         files.id = UUID()
         files.kind = .sftp
         files.name = "\(profile.title) · SFTP"
-        add(TerminalSession(profile: files, passwordSource: profile))
+        add(TerminalSession(fontSize: terminalFontSize, profile: files, passwordSource: profile))
     }
 
     func openTool(_ executable: String, _ args: [String], title: String) {
-        add(TerminalSession(name: title, command: LaunchCommand(executable, args)))
+        add(TerminalSession(fontSize: terminalFontSize, name: title, command: LaunchCommand(executable, args)))
     }
 
     private func add(_ session: TerminalSession, selectNew: Bool = true) {
         let id = session.id
+        session.view.paneClicked = { [weak self] in
+            guard let self, self.selected != id, self.paneIDs.contains(id) else { return }
+            self.select(id)
+        }
         session.view.committedText = { [weak self] text in
             self?.syncPeers(from: id).forEach { $0.view.send(txt: text) }
         }
@@ -528,7 +602,7 @@ final class Workspace: ObservableObject {
             ids.append(id)
         }
         while ids.count < next.capacity {
-            let local = TerminalSession()
+            let local = TerminalSession(fontSize: terminalFontSize)
             add(local, selectNew: false)
             ids.append(local.id)
         }
@@ -543,18 +617,34 @@ final class Workspace: ObservableObject {
         if layout != .vertical { layout = .horizontal }
     }
 
+    var canToggleBroadcast: Bool {
+        !syncIDs.isEmpty || (!showsHome && visiblePanes.count >= 2)
+    }
+
+    func toggleBroadcast() {
+        if !syncIDs.isEmpty {
+            stopSync()
+        } else if canToggleBroadcast {
+            startSync(Set(visiblePanes.map(\.id)))
+        }
+    }
+
     func startSync(_ selectedIDs: Set<UUID>) {
         let targets = sessions.filter { selectedIDs.contains($0.id) && $0.canSync }
         guard (2...4).contains(targets.count), targets.count == selectedIDs.count else {
-            error = "请选择 2 到 4 个本地终端或已登录的 SSH 终端。"
+            error = "命令扩散需要 2 到 4 个本地终端或已登录的 SSH 终端。可在「多终端输入」中单独选择。"
             return
         }
         stopSync()
-        paneIDs = targets.map(\.id)
-        layout = targets.count == 2 ? .horizontal : .grid
+        // Keep existing pane positions, including any unselected panes.
+        if !selectedIDs.isSubset(of: paneIDs) {
+            paneIDs = targets.map(\.id)
+            layout = targets.count == 2 ? .horizontal : .grid
+        }
         selected = selected.flatMap { selectedIDs.contains($0) ? $0 : nil } ?? targets[0].id
         showsHome = false
         syncIDs = selectedIDs
+        active?.focus()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             MainActor.assumeIsolated { self?.syncKey(event) }
             return event
@@ -567,8 +657,10 @@ final class Workspace: ObservableObject {
     }
 
     private func syncPeers(from id: UUID) -> [TerminalSession] {
-        guard syncIDs.contains(id) else { return [] }
-        return sessions.filter { $0.id != id && syncIDs.contains($0.id) && $0.state.canSend }
+        guard syncIDs.contains(id), !showsHome else { return [] }
+        let members = visiblePanes.filter { syncIDs.contains($0.id) && $0.canSync }
+        guard members.count == syncIDs.count else { stopSync(); return [] }
+        return members.filter { $0.id != id }
     }
 
     private func syncKey(_ event: NSEvent) {
@@ -600,7 +692,7 @@ final class Workspace: ObservableObject {
         if characters.unicodeScalars.contains(where: { (0xf700...0xf8ff).contains($0.value) }) {
             if event.type == .keyDown { source.view.forwardedKeyTime = event.timestamp }
             peers.forEach { $0.view.replay(event) }
-        } else if event.type == .keyDown, !source.view.keyboardModes.kittyFlags.isEmpty,
+        } else if event.type == .keyDown, (event.isARepeat || !source.view.keyboardModes.kittyFlags.isEmpty),
                   !characters.isEmpty, !event.modifierFlags.contains(.option) {
             source.view.forwardedKeyTime = event.timestamp
             peers.forEach { $0.view.send(txt: characters) }
@@ -630,6 +722,11 @@ final class Workspace: ObservableObject {
     }
 
     func shutdown() {
+        // AppKit can retain tiling metadata even after setFrame. If the user
+        // hasn't moved or resized since reset, let defaultSize apply on launch.
+        if let window, resetWindowFrame == window.frame, !window.frameAutosaveName.isEmpty {
+            NSWindow.removeFrame(usingName: window.frameAutosaveName)
+        }
         stopSync()
         sessions.forEach { $0.stop() }
         externalProcesses.filter(\.isRunning).forEach { $0.terminate() }

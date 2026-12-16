@@ -169,6 +169,98 @@ private func expectFailure<Failure: Error>(_ failure: Failure.Type, line: UInt =
     throw CheckFailure(description: "Expected \(failure) at line \(line)")
 }
 
+private func paneSizes() throws {
+    let left = Pane.connections
+    try expect(left.extent(saved: nil, available: 1139) == 242)
+    let width = left.extent(saved: nil, available: 1139, drag: 93)
+    try expect(width == 335)
+    let saved = left.preference(for: width, available: 1139)
+    try expect(left.extent(saved: saved, available: 759, reserve: 223) == 251)
+    try expect(left.extent(saved: saved, available: 1139, reserve: 223) == 335)
+    try expect(left.extent(saved: saved, available: 1139, drag: 200) == 356)
+    try expect(Pane.connectionsAboveFiles.extent(saved: 310, available: 416) == 250)
+    for pane in [Pane.filesLeft, .filesRight] {
+        try expect(pane.extent(saved: 280, available: 800) == 280)
+        try expect(pane.extent(saved: 280, available: 508) == 223)
+    }
+    for pane in [Pane.columns, .rows, .gridRows, .gridTop, .gridBottom] {
+        let ratio = pane.preference(for: 320, available: 800)
+        try expect(pane.extent(saved: ratio, available: 500) == 200)
+        try expect(pane.extent(saved: nil, available: 500) == 250)
+        try expect(pane.extent(saved: .nan, available: 500) == 250)
+        try expect(pane.extent(saved: ratio, available: 500, drag: -500) == pane.minimumContent)
+    }
+}
+
+private func connectionOrdering() throws {
+    var list = ["C", "A", "B", "D", "E"].map { name in
+        var profile = ConnectionProfile()
+        profile.name = name
+        profile.group = name < "D" ? "A/Sub" : "B"
+        return profile
+    }
+    let ids = list.map(\.id)
+    var order = ConnectionOrder()
+    try expect(order.sorted(Array(list.prefix(3))).map(\.name) == ["A", "B", "C"])
+    order.place(ids[4], at: .before(ids[3]), in: list)
+    order.place(ids[0], at: .before(ids[1]), in: list)
+    try expect(order.ids == [ids[4], ids[3], ids[0], ids[1], ids[2]])
+    order.place(ids[1], at: .after(ids[2]), in: list)
+    order.place(ids[0], at: .before(ids[3]), in: list)
+    list[0].name = "Zulu"
+    let restored = ConnectionOrder(saved: order.ids)
+    try expect(restored.sorted(Array(list.prefix(3))).map(\.name) == ["Zulu", "B", "A"])
+    try expect(restored.sorted(Array(list.suffix(2))).map(\.name) == ["E", "D"])
+    order.place(ids[0], at: .before(ids[1]), in: list)
+    try expect(order.sorted(Array(list.prefix(3))).map(\.name) == ["B", "Zulu", "A"])
+    order.place(ids[1], at: .after(ids[2]), in: list)
+    try expect(order.sorted(Array(list.prefix(3))).map(\.name) == ["B", "A", "Zulu"])
+    var tree = ConnectionFolders(profiles: list)
+    try tree.move(ids[0], to: "B", profiles: &list)
+    order.place(ids[0], at: .end, in: list)
+    try expect(order.sorted(list.filter { $0.group == "B" }).map(\.name) == ["E", "D", "Zulu"])
+}
+
+private func folderOrdering() throws {
+    var profiles: [ConnectionProfile] = []
+    var tree = ConnectionFolders(extra: ["A/one", "A/two", "B/one", "C"])
+    try tree.moveFolder("C", to: "", at: .before("A"), profiles: &profiles)
+    try tree.moveFolder("A/one", to: "A", at: .after("A/two"), profiles: &profiles)
+    try expect(tree.ordered == ["", "C", "A", "A/two", "A/one", "B", "B/one"])
+    try tree.moveFolder("A", to: "", at: .after("B"), profiles: &profiles)
+    try tree.moveFolder("B/one", to: "B", at: .before("A/one"), profiles: &profiles)
+    try tree.moveFolder("", to: "", at: .after("C"), profiles: &profiles)
+    try tree.rename("A", to: "D", profiles: &profiles)
+    let restored = ConnectionFolders(extra: Array(tree.paths), order: tree.manualOrder)
+    try expect(restored.ordered == ["C", "", "B", "B/one", "D", "D/two", "D/one"])
+    tree.remove("B", profiles: &profiles)
+    try tree.create(in: "", name: "AA")
+    try expect(tree.ordered == ["C", "", "D", "D/two", "D/one", "AA"])
+
+    var item = ConnectionProfile()
+    item.group = "D/two"
+    item.host = "test.invalid"
+    profiles.append(item)
+    tree.collapsed = ["C", "D/two"]
+    try tree.moveFolder("D", to: "C", at: .end, profiles: &profiles)
+    try expect(tree.ordered == ["C", "C/D", "C/D/two", "C/D/one", "", "AA"])
+    try expect(tree.collapsed == ["C/D/two"] && profiles[0].group == "C/D/two")
+    try expect(profiles[0].id == item.id && profiles[0].passwordScope == item.passwordScope)
+    let original = tree
+    try tree.moveFolder("C", to: "C/D/one", at: .end, profiles: &profiles)
+    try tree.moveFolder("", to: "C", at: .end, profiles: &profiles)
+    try expect(tree == original)
+    try tree.moveFolder("C/D", to: "", at: .before("AA"), profiles: &profiles)
+    try expect(tree.ordered == ["C", "", "D", "D/two", "D/one", "AA"])
+    try expect(profiles == [item])
+    try tree.create(in: "C", name: "D")
+    let withConflict = tree
+    try expectFailure(ConnectionError.self) {
+        try tree.moveFolder("D", to: "C", at: .end, profiles: &profiles)
+    }
+    try expect(tree == withConflict && profiles == [item])
+}
+
 private func folderManagement() throws {
     let root = try scratchDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
@@ -244,6 +336,9 @@ private func releaseComparison() throws {
         return try JSONDecoder().decode(Release.self, from: Data(json.utf8))
     }
     try expect(try release("v1.0.10").compare(to: "1.0.3") == .orderedDescending)
+    try expect(try release("v1.1.0").compare(to: "1.0.4") == .orderedDescending)
+    try expect(try release("v1.1.0").compare(to: "1.0.5") == .orderedDescending)
+    try expect(try release("v1.1.0").compare(to: "1.1.0") == .orderedSame)
     try expect(try release("1.0.3").compare(to: "1.0.3") == .orderedSame)
     try expect(try release("v1.0.1").compare(to: "1.0.3") == .orderedAscending)
     try expect(try release("v2.0.0").compare(to: "1.10.9") == .orderedDescending)
@@ -256,6 +351,9 @@ private func releaseComparison() throws {
 @main
 private enum Check {
     static func main() throws {
+        try paneSizes()
+        try folderOrdering()
+        try connectionOrdering()
         try folderManagement()
         try localProfiles()
         try releaseComparison()
@@ -266,6 +364,6 @@ private enum Check {
         try savedPasswordsStayLocal()
         try sftpListsAndTransfersPipelinedBytesWithoutOverwriting()
         try sftpEditsTextAndChecksOriginalBeforeReplacing()
-        print("PASS: folders, local directories, release comparison, local password storage, SSH options, loopback forwarding, profiles, SFTP integrity, edit write-back, mode/BOM preservation, and conflicting edits.")
+        print("PASS: pane sizes, folders, local directories, release comparison, local password storage, SSH options, loopback forwarding, profiles, SFTP integrity, edit write-back, mode/BOM preservation, and conflicting edits.")
     }
 }

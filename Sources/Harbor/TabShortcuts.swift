@@ -33,7 +33,8 @@ struct TabShortcuts: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if let token { NSEvent.removeMonitor(token); self.token = nil }
-            guard window != nil else { return }
+            guard let window else { return }
+            workspace?.window = window
             token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 MainActor.assumeIsolated { self?.handle(event) == true } ? nil : event
             }
@@ -49,6 +50,20 @@ struct TabShortcuts: NSViewRepresentable {
                 return true
             }
             guard workspace.edit == nil else { return false }
+            if workspace.visibleSession != nil {
+                if flags == .command || flags == [.command, .shift], key == "=" || key == "+" {
+                    workspace.zoomTerminal(by: 1)
+                    return true
+                }
+                if flags == .command, key == "-" {
+                    workspace.zoomTerminal(by: -1)
+                    return true
+                }
+                if flags == .command, key == "0" {
+                    workspace.resetTerminalFont()
+                    return true
+                }
+            }
             if event.keyCode == 48, flags == .control || flags == [.control, .shift] {
                 workspace.cycleTab(flags.contains(.shift) ? -1 : 1)
             } else if flags == [.command, .shift], ["[", "{", "]", "}"].contains(key) {

@@ -3,6 +3,8 @@ import RemoteCore
 import SwiftUI
 
 struct FileBrowser: View {
+    @Environment(\.interfaceSize) private var interfaceSize
+    @CurrentPalette private var palette
     @ObservedObject var session: TerminalSession
     @ViewState private var path = "."
     @ViewState private var address = "."
@@ -33,20 +35,20 @@ struct FileBrowser: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 7) {
-                Image(systemName: "folder").foregroundStyle(Surface.accent).accessibilityHidden(true)
+                Image(systemName: "folder").foregroundStyle(palette.accent).accessibilityHidden(true)
                 Text("远程文件").fontWeight(.semibold)
                 Spacer()
-                Text("SFTP").font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Surface.muted)
+                Text("SFTP").font(interfaceSize.detail.weight(.medium).monospaced())
+                    .foregroundStyle(palette.muted)
                 Menu {
                     Toggle("显示隐藏文件", isOn: $showHidden)
                 } label: {
-                    Image(systemName: "ellipsis").foregroundStyle(Surface.muted)
+                    Image(systemName: "ellipsis").foregroundStyle(palette.muted)
                         .accessibilityLabel("文件显示选项")
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             }
-            .font(.system(size: 12))
+            .font(interfaceSize.body)
             .padding(.horizontal, 10).frame(height: 32)
 
             HStack(spacing: 2) {
@@ -69,43 +71,43 @@ struct FileBrowser: View {
             .padding(.horizontal, 9).padding(.bottom, 5)
             .disabled(busy || !session.fileAccess)
             TextField("远程路径", text: $address,
-                      prompt: Text("远程路径").foregroundStyle(Surface.muted))
+                      prompt: Text("远程路径").foregroundStyle(palette.muted))
                 .textFieldStyle(.plain)
-                .font(.system(size: 11, design: .monospaced))
-                .padding(.horizontal, 7).frame(height: 25)
-                .background(Surface.rail, in: RoundedRectangle(cornerRadius: 4))
-                .overlay { RoundedRectangle(cornerRadius: 4).strokeBorder(Surface.border) }
+                .font(interfaceSize.label.monospaced())
+                .padding(.horizontal, 7).frame(height: interfaceSize.rowHeight - 2)
+                .background(palette.rail, in: RoundedRectangle(cornerRadius: 4))
+                .overlay { RoundedRectangle(cornerRadius: 4).strokeBorder(palette.border) }
                 .padding(.horizontal, 10).padding(.bottom, 8)
                 .disabled(busy || !session.fileAccess)
                 .help(address)
                 .onSubmit { browse(address) }
 
-            Rectangle().fill(Surface.border).frame(height: 1)
+            Rectangle().fill(palette.border).frame(height: 1)
             HStack {
                 Text("名称")
                 Spacer()
                 Text("大小")
             }
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(Surface.muted)
-            .padding(.horizontal, 11).frame(height: 22)
-            .background(Surface.rail)
-            Rectangle().fill(Surface.border).frame(height: 1)
+            .font(interfaceSize.detail.weight(.semibold))
+            .foregroundStyle(palette.muted)
+            .padding(.horizontal, 11).frame(height: interfaceSize.rowHeight - 5)
+            .background(palette.rail)
+            Rectangle().fill(palette.border).frame(height: 1)
             if !session.fileAccess {
                 VStack(alignment: .leading, spacing: 5) {
                     if session.state == .connecting || session.state == .waiting {
                         Text("等待 SSH 登录")
-                        Text("连接建立后会自动读取目录。").foregroundStyle(Surface.muted)
+                        Text("连接建立后会自动读取目录。").foregroundStyle(palette.muted)
                     } else {
                         Text("SSH 已断开")
-                        Text("重新连接后可继续浏览。").foregroundStyle(Surface.muted)
+                        Text("重新连接后可继续浏览。").foregroundStyle(palette.muted)
                     }
                 }
-                .font(.system(size: 11)).padding(11)
+                .font(interfaceSize.label).padding(11)
                 Spacer()
             } else if visibleEntries.isEmpty && !busy && error == nil {
-                Text("目录为空。").font(.system(size: 11))
-                    .foregroundStyle(Surface.muted).padding(11)
+                Text("目录为空。").font(interfaceSize.label)
+                    .foregroundStyle(palette.muted).padding(11)
                 Spacer()
             } else {
                 ScrollView {
@@ -118,11 +120,11 @@ struct FileBrowser: View {
             }
             if let error {
                 Label(error, systemImage: "exclamationmark.circle")
-                    .font(.system(size: 11)).foregroundStyle(Surface.error)
+                    .font(interfaceSize.label).foregroundStyle(palette.error)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 10).padding(.vertical, 6).textSelection(.enabled)
             }
-            Rectangle().fill(Surface.border).frame(height: 1)
+            Rectangle().fill(palette.border).frame(height: 1)
             HStack(spacing: 6) {
                 if busy {
                     if let progress {
@@ -142,10 +144,10 @@ struct FileBrowser: View {
                         .help("远程 shell 报告工作目录时跟随")
                 }
             }
-            .font(.system(size: 10)).foregroundStyle(Surface.muted)
-            .padding(.horizontal, 10).frame(height: 25)
+            .font(interfaceSize.detail).foregroundStyle(palette.muted)
+            .padding(.horizontal, 10).frame(height: interfaceSize.rowHeight - 2)
         }
-        .background(Surface.sidebar)
+        .background(palette.sidebar)
         .onAppear {
             if session.fileAccess { browse(follow ? session.currentPath ?? session.remoteFilePath : session.remoteFilePath) }
         }
@@ -202,8 +204,8 @@ struct FileBrowser: View {
     private func fileAction(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Surface.text)
+                .font(interfaceSize.label.weight(.medium))
+                .foregroundStyle(palette.text)
                 .frame(width: 24, height: 24)
         }
         .buttonStyle(WorkbenchButtonStyle())
@@ -219,16 +221,16 @@ struct FileBrowser: View {
             HStack(spacing: 6) {
                 Image(systemName: entry.isDirectory ? "folder.fill" : entry.isLink ? "link" : "doc")
                     .frame(width: 15)
-                    .foregroundStyle(entry.isDirectory ? Surface.folder : Surface.muted)
+                    .foregroundStyle(entry.isDirectory ? palette.folder : palette.muted)
                     .accessibilityHidden(true)
                 Text(entry.name).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 3)
                 if !entry.isDirectory, let size = entry.size, size <= UInt64(Int64.max) {
                     Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
-                        .font(.system(size: 10).monospacedDigit()).foregroundStyle(Surface.muted)
+                        .font(interfaceSize.detail.monospacedDigit()).foregroundStyle(palette.muted)
                 }
             }
-            .font(.system(size: 11)).padding(.horizontal, 6).frame(height: 23)
+            .font(interfaceSize.label).padding(.horizontal, 6).frame(height: interfaceSize.rowHeight - 2)
         }
         .buttonStyle(WorkbenchButtonStyle(selected: selected))
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -366,6 +368,7 @@ struct FileBrowser: View {
 }
 
 private struct NameDialog: View {
+    @Environment(\.interfaceSize) private var interfaceSize
     @Environment(\.dismiss) private var dismiss
     @ViewState var initial: String
     let title: String
@@ -373,7 +376,7 @@ private struct NameDialog: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(title).font(.headline)
+            Text(title).font(interfaceSize.body.weight(.semibold))
             TextField("名称", text: $initial)
             HStack {
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)

@@ -2,6 +2,7 @@ import RemoteCore
 import SwiftUI
 
 struct TunnelManager: View {
+    @CurrentPalette private var palette
     @ObservedObject var workspace: Workspace
     @Environment(\.openWindow) private var openWindow
     @ViewState private var draft: ConnectionProfile?
@@ -41,9 +42,9 @@ struct TunnelManager: View {
             }
         }
         .frame(minWidth: 520, minHeight: 300)
-        .background(Surface.sidebar)
-        .foregroundStyle(Surface.text)
-        .tint(Surface.accent)
+        .background(palette.sidebar)
+        .foregroundStyle(palette.text)
+        .tint(palette.accent)
         .sheet(item: $draft) { profile in
             ConnectionForm(draft: profile, workspace: workspace, kindLocked: true, onConnect: start)
         }
@@ -77,6 +78,8 @@ struct TunnelManager: View {
 }
 
 private struct TunnelRow: View {
+    @Environment(\.interfaceSize) private var interfaceSize
+    @CurrentPalette private var palette
     let profile: ConnectionProfile
     let session: TerminalSession?
     let start: () -> Void
@@ -97,16 +100,16 @@ private struct TunnelRow: View {
     func content<Actions: View>(status: String, active: Bool, @ViewBuilder actions: () -> Actions) -> some View {
         HStack(spacing: 12) {
             Image(systemName: "arrow.left.arrow.right")
-                .foregroundStyle(active ? Surface.accent : Surface.muted)
+                .foregroundStyle(active ? palette.accent : palette.muted)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(profile.title).font(.headline).lineLimit(1)
+                Text(profile.title).font(interfaceSize.body.weight(.semibold)).lineLimit(1)
                 Text(verbatim: "\(profile.forwardKind.title) · 127.0.0.1:\(profile.listenPort) · \(profile.endpoint)")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(Surface.muted).lineLimit(1).truncationMode(.middle)
+                    .font(interfaceSize.label.monospaced())
+                    .foregroundStyle(palette.muted).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 4)
-            Text(status).font(.caption.weight(.medium)).foregroundStyle(active ? Surface.accent : Surface.muted)
+            Text(status).font(interfaceSize.detail.weight(.medium)).foregroundStyle(active ? palette.accent : palette.muted)
             actions()
         }
         .padding(.horizontal, 14).frame(minHeight: 52)

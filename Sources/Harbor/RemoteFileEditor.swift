@@ -3,6 +3,8 @@ import RemoteCore
 import SwiftUI
 
 struct RemoteFileEditor: View {
+    @Environment(\.interfaceSize) private var interfaceSize
+    @CurrentPalette private var palette
     @ObservedObject var session: TerminalSession
     let path: String
     @Environment(\.dismiss) private var dismiss
@@ -19,20 +21,20 @@ struct RemoteFileEditor: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 5) {
                 Text((path as NSString).lastPathComponent).font(.title2.weight(.semibold)).lineLimit(1)
-                Text(path).font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(Surface.muted).lineLimit(1).truncationMode(.middle)
+                Text(path).font(interfaceSize.label.monospaced())
+                    .foregroundStyle(palette.muted).lineLimit(1).truncationMode(.middle)
             }
             .padding(15)
             Divider()
             if original != nil {
                 TextEditor(text: $text)
-                    .font(.system(size: 13, design: .monospaced))
+                    .font(interfaceSize.heading.monospaced())
                     .accessibilityLabel("远程文件内容")
                     .scrollContentBackground(.hidden)
                     .padding(8)
                     .disabled(busy)
                     .frame(maxHeight: .infinity)
-                    .background(Surface.terminal)
+                    .background(palette.terminal)
             } else if busy {
                 ProgressView("正在读取远程文件…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -41,7 +43,7 @@ struct RemoteFileEditor: View {
             }
             if let failure {
                 Label(failure, systemImage: "exclamationmark.circle")
-                    .foregroundStyle(Surface.error).font(.callout)
+                    .foregroundStyle(palette.error).font(interfaceSize.label)
                     .padding(.horizontal, 15).padding(.vertical, 10)
             }
             Divider()
@@ -60,11 +62,11 @@ struct RemoteFileEditor: View {
                     .keyboardShortcut("s", modifiers: .command)
                     .disabled(busy || !dirty || !session.fileAccess)
             }
-            .font(.callout)
+            .font(interfaceSize.label)
             .padding(12)
         }
         .frame(minWidth: 615, idealWidth: 710, minHeight: 415, idealHeight: 526)
-        .background(Surface.sidebar)
+        .background(palette.sidebar)
         .interactiveDismissDisabled(dirty || busy)
         .confirmationDialog("关闭并放弃修改？", isPresented: $discardConfirmation) {
             Button("放弃修改", role: .destructive) { dismiss() }

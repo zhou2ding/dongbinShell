@@ -3,6 +3,8 @@ import RemoteCore
 import SwiftUI
 
 struct ConnectionForm: View {
+    @Environment(\.interfaceSize) private var interfaceSize
+    @CurrentPalette private var palette
     @Environment(\.dismiss) private var dismiss
     @ViewState var draft: ConnectionProfile
     @ObservedObject var workspace: Workspace
@@ -51,7 +53,7 @@ struct ConnectionForm: View {
                             }
                         }
                         Text("名称留空时使用文件夹名。每次打开都会进入这个目录。")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(interfaceSize.detail).foregroundStyle(.secondary)
                     } else if draft.kind == .serial {
                         serialInput
                     } else {
@@ -74,7 +76,7 @@ struct ConnectionForm: View {
                                 SecureField("登录密码", text: $password,
                                             prompt: Text(savedScope == nil ? "请输入 SSH 密码" : "已保存，输入新密码可替换"))
                                 Text("密码仅保存在本机应用数据库中，未加密。取消勾选并保存即可清除。")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .font(interfaceSize.detail).foregroundStyle(.secondary)
                             }
                         }
                         HStack {
@@ -91,7 +93,7 @@ struct ConnectionForm: View {
                             Toggle("通过 tmux 恢复远程会话", isOn: $draft.persistentShell)
                             if draft.persistentShell {
                                 Text("远程主机需要安装 tmux。连接中断后，重新连接会打开原来的 tmux 会话。")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .font(interfaceSize.detail).foregroundStyle(.secondary)
                             }
                         }
                         if (draft.kind == .ssh && draft.persistentShell) || draft.kind == .tunnel {
@@ -99,7 +101,7 @@ struct ConnectionForm: View {
                         }
                         if draft.kind == .mosh {
                             Text("Mac 和远程主机都需要安装 Mosh，网络需要允许 Mosh 的 UDP 流量。")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(interfaceSize.detail).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -114,7 +116,7 @@ struct ConnectionForm: View {
                             TextField("目标端口", value: $draft.targetPort, format: .number.grouping(.never))
                         }
                         Text("监听地址为 127.0.0.1。")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(interfaceSize.detail).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -122,7 +124,7 @@ struct ConnectionForm: View {
             Divider()
             if let error {
                 Label(error, systemImage: "exclamationmark.circle")
-                    .font(.callout).foregroundStyle(.red)
+                    .font(interfaceSize.label).foregroundStyle(.red)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 24).padding(.top, 12)
             }
@@ -134,7 +136,7 @@ struct ConnectionForm: View {
             }
             .padding(.horizontal, 24).padding(.vertical, 14)
         }
-        .frame(width: 610, height: 623)
+        .frame(width: interfaceSize == .large ? 680 : 630, height: 623)
         .onAppear {
             guard !ready else { return }
             port = draft.port.map(String.init) ?? ""
@@ -150,16 +152,16 @@ struct ConnectionForm: View {
     }
 
     private var protocolPicker: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 6), spacing: 6) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 5), spacing: 6) {
             ForEach(ConnectionKind.allCases) { kind in
                 Button { draft.kind = kind } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: kind.icon).font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(draft.kind == kind ? Surface.accent : Surface.muted)
+                        Image(systemName: kind.icon).font(interfaceSize.body.weight(.medium))
+                            .foregroundStyle(draft.kind == kind ? palette.accent : palette.muted)
                             .accessibilityHidden(true)
-                        Text(kind.title).font(.system(size: 11, weight: .medium)).lineLimit(1)
+                        Text(kind.title).font(interfaceSize.label.weight(.medium)).lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity).frame(height: 27)
+                    .frame(maxWidth: .infinity).frame(height: interfaceSize.rowHeight)
                     .padding(.horizontal, 3)
                 }
                 .buttonStyle(WorkbenchButtonStyle(selected: draft.kind == kind))
@@ -235,6 +237,7 @@ struct ConnectionForm: View {
 }
 
 struct BroadcastForm: View {
+    @Environment(\.interfaceSize) private var interfaceSize
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var workspace: Workspace
     private var sessions: [TerminalSession] { workspace.sessions }
@@ -244,8 +247,8 @@ struct BroadcastForm: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             Text("多终端输入").font(.title2.weight(.semibold))
-            Text("选择终端发送命令，也可以同步按键和粘贴。同步输入支持本地终端和已登录的 SSH 终端。")
-                .font(.callout).foregroundStyle(.secondary)
+            Text("可发送一次命令，或选 2 到 4 个本地或已登录的 SSH 终端开启命令扩散。开启后，输入、粘贴和回车都会同步。输入密码前请先停止扩散。")
+                .font(interfaceSize.label).foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array(sessions.enumerated()).filter { $0.element.state.canSend }, id: \.element.id) { index, session in
@@ -253,7 +256,7 @@ struct BroadcastForm: View {
                             if $0 { selected.insert(session.id) } else { selected.remove(session.id) }
                         })) {
                             HStack(spacing: 7) {
-                                Text("标签 \(index + 1)").font(.caption).foregroundStyle(.secondary)
+                                Text("标签 \(index + 1)").font(interfaceSize.detail).foregroundStyle(.secondary)
                                 Text(session.profile.map { "\($0.title) · \($0.endpoint)" } ?? session.title)
                             }
                         }
@@ -264,11 +267,11 @@ struct BroadcastForm: View {
             }
             .frame(height: 110)
             TextField("命令", text: $command)
-                .font(.system(.body, design: .monospaced))
+                .font(interfaceSize.heading.monospaced())
             HStack {
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("开始同步输入") {
+                Button("开启命令扩散") {
                     workspace.startSync(selected)
                     dismiss()
                 }

@@ -1,13 +1,6 @@
 import RemoteCore
 import SwiftUI
 
-struct FolderBounds: PreferenceKey {
-    static let defaultValue: [String: CGRect] = [:]
-    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
-        value.merge(nextValue()) { _, new in new }
-    }
-}
-
 enum FolderAction: Identifiable {
     case create(String), rename(String)
     var id: String {
@@ -19,6 +12,8 @@ enum FolderAction: Identifiable {
 }
 
 struct FolderForm: View {
+    @Environment(\.interfaceSize) private var interfaceSize
+    @CurrentPalette private var palette
     let action: FolderAction
     let workspace: Workspace
     @Environment(\.dismiss) private var dismiss
@@ -37,7 +32,7 @@ struct FolderForm: View {
                 Label(path, systemImage: "folder")
             }
             TextField("文件夹名称", text: $name).focused($focused)
-            if let error { Text(error).foregroundStyle(Surface.error).font(.callout) }
+            if let error { Text(error).foregroundStyle(palette.error).font(interfaceSize.label) }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -66,6 +61,8 @@ struct FolderForm: View {
 }
 
 struct FolderHeader: View {
+    @Environment(\.interfaceSize) private var interfaceSize
+    @CurrentPalette private var palette
     let path: String
     let expanded: Bool
     let searching: Bool
@@ -73,6 +70,12 @@ struct FolderHeader: View {
     let edit: (FolderAction) -> Void
     let remove: () -> Void
     let targeted: Bool
+    let siblings: [String]
+
+    private func neighbor(_ offset: Int) -> String? {
+        guard let index = siblings.firstIndex(of: path), siblings.indices.contains(index + offset) else { return nil }
+        return siblings[index + offset]
+    }
 
     var body: some View {
         Button {
@@ -80,14 +83,14 @@ struct FolderHeader: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 8, weight: .semibold)).foregroundStyle(Surface.muted)
+                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(palette.muted)
                     .frame(width: 10)
-                Image(systemName: "folder.fill").foregroundStyle(Surface.folder).accessibilityHidden(true)
+                Image(systemName: "folder.fill").foregroundStyle(palette.folder).accessibilityHidden(true)
                 Text(ConnectionFolders.label(path)).fontWeight(.medium).lineLimit(1)
                 Spacer()
             }
-            .font(.system(size: 11))
-            .padding(.horizontal, 5).frame(height: 24)
+            .font(interfaceSize.body)
+            .padding(.horizontal, 5).frame(height: interfaceSize.rowHeight)
         }
         .buttonStyle(WorkbenchButtonStyle(selected: targeted))
         .accessibilityValue(expanded ? "已展开" : "已折叠")
@@ -99,15 +102,20 @@ struct FolderHeader: View {
                 workspace.edit = draft
             }
             Button(path.isEmpty ? "新建文件夹…" : "新建子文件夹…") { edit(.create(path)) }
+            if !searching {
+                Divider()
+                Button("上移") {
+                    if let target = neighbor(-1) { workspace.moveFolder(path, to: ConnectionFolders.parent(path), at: .before(target)) }
+                }.disabled(neighbor(-1) == nil)
+                Button("下移") {
+                    if let target = neighbor(1) { workspace.moveFolder(path, to: ConnectionFolders.parent(path), at: .after(target)) }
+                }.disabled(neighbor(1) == nil)
+            }
             if !path.isEmpty {
+                Divider()
                 Button("重命名…") { edit(.rename(path)) }
                 Divider()
                 Button("删除文件夹…", role: .destructive, action: remove)
-            }
-        }
-        .background {
-            GeometryReader { geometry in
-                Color.clear.preference(key: FolderBounds.self, value: [path: geometry.frame(in: .named("folderTree"))])
             }
         }
     }
