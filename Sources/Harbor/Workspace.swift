@@ -88,8 +88,22 @@ final class TerminalSession: ObservableObject, Identifiable, LocalProcessTermina
     private var manualStop = false
 
     var title: String { profile?.title ?? label }
+    var isLocalShell: Bool { profile?.kind == .local || (profile == nil && presetCommand == nil) }
+
+    func directoryToSave() -> String? {
+        // Read the actual local shell cwd, even when the prompt does not emit OSC 7.
+        guard isLocalShell, state.canSend, let pid = view.process?.shellPid, pid > 0 else { return nil }
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+        let path = withUnsafeBytes(of: &info.pvi_cdir.vip_path) {
+            String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return path.hasPrefix("/") ? path : nil
+    }
+
     var canSync: Bool {
-        state.canSend && (profile?.kind == .ssh || (profile == nil && presetCommand == nil))
+        state.canSend && (profile?.kind == .ssh || isLocalShell)
     }
 
     var fileAccess: Bool {
@@ -118,7 +132,7 @@ final class TerminalSession: ObservableObject, Identifiable, LocalProcessTermina
                                         font: .monospacedSystemFont(ofSize: 13, weight: .regular),
                                         options: TerminalOptions(scrollback: 10_000, maximumOscBytes: 1_048_576))
         view.highlightsAllSearchMatches = true
-        view.resolvesLinksAgainstShellDirectory = profile == nil && command == nil
+        view.resolvesLinksAgainstShellDirectory = (profile == nil || profile?.kind == .local) && command == nil
         view.processDelegate = self
         view.terminalDelegate = self
     }
@@ -174,10 +188,12 @@ final class TerminalSession: ObservableObject, Identifiable, LocalProcessTermina
             env["TERM_PROGRAM"] = "dongbinShell"
             env["PATH"] = ([env["PATH"]] .compactMap { $0 } + toolSearchPath).joined(separator: ":")
             if env["LANG"]?.uppercased().contains("UTF-8") != true { env["LANG"] = "en_US.UTF-8" }
+            let directory = try profile?.kind == .local ? profile?.startingDirectory() : workingDirectory
+            if isLocalShell { env.removeValue(forKey: "PWD") }
             state = socket == nil ? .running : .connecting
             view.startProcess(executable: command.executable, args: command.arguments,
                               environment: env.map { "\($0.key)=\($0.value)" },
-                              currentDirectory: workingDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path)
+                              currentDirectory: directory ?? FileManager.default.homeDirectoryForCurrentUser.path)
             if let socket {
                 monitor = Task { [weak self] in
                     while !Task.isCancelled {
@@ -283,7 +299,7 @@ final class TerminalSession: ObservableObject, Identifiable, LocalProcessTermina
     func kittyClipboardWrite(source: TerminalView, location: KittyClipboardLocation, content: KittyClipboardWriteContent) -> KittyClipboardWriteResult { .unsupported }
     func kittyClipboardRequestPermission(source: TerminalView, request: KittyClipboardPermissionRequest) -> KittyClipboardPermissionResult { .deny }
     func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
-        if profile != nil {
+        if profile != nil && !isLocalShell {
             guard let url = URL(string: request.link), ["https", "http"].contains(url.scheme?.lowercased() ?? "") else { return }
         }
         view.requestOpenLink(source: source, request: request)
@@ -292,6 +308,7 @@ final class TerminalSession: ObservableObject, Identifiable, LocalProcessTermina
 
 @MainActor
 final class Workspace: ObservableObject {
+    @Published private(set) var folders = ConnectionFolders()
     @Published private(set) var profiles: [ConnectionProfile] = []
     @Published private(set) var sessions: [TerminalSession] = []
     @Published var selected: UUID?
@@ -316,6 +333,8 @@ final class Workspace: ObservableObject {
     private var powerAssertion: NSObjectProtocol?
     private var externalProcesses: [Process] = []
     private var launchHistory: [String]
+    private let folderKey = "connection-folder-paths"
+    private let collapsedKey = "collapsed-connection-folders"
     private let workspaceKey = "last-opened-profiles"
 
     var active: TerminalSession? { sessions.first { $0.id == selected } }
@@ -340,7 +359,45 @@ final class Workspace: ObservableObject {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         store = ProfileStore(file: base.appendingPathComponent("Harbor/connections.json"))
         launchHistory = UserDefaults.standard.stringArray(forKey: workspaceKey) ?? []
-        do { profiles = try store.load() } catch { self.error = error.localizedDescription }
+        do {
+            profiles = try store.load()
+            folders = ConnectionFolders(profiles: profiles, extra: UserDefaults.standard.stringArray(forKey: folderKey) ?? [])
+            folders.collapsed = Set(UserDefaults.standard.stringArray(forKey: collapsedKey) ?? []).intersection(folders.paths)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func toggleFolder(_ path: String) {
+        if !folders.collapsed.insert(path).inserted { folders.collapsed.remove(path) }
+        UserDefaults.standard.set(Array(folders.collapsed), forKey: collapsedKey)
+    }
+
+    private func rememberFolders(_ next: ConnectionFolders) {
+        folders = next
+        UserDefaults.standard.set(Array(next.paths), forKey: folderKey)
+        UserDefaults.standard.set(Array(next.collapsed), forKey: collapsedKey)
+    }
+
+    func editFolders(_ change: (inout ConnectionFolders, inout [ConnectionProfile]) throws -> Void) throws {
+        var next = folders
+        var list = profiles
+        try change(&next, &list)
+        // Moving profiles keeps their IDs and authentication scopes unchanged.
+        if list != profiles {
+            try store.save(list)
+            profiles = list
+        }
+        rememberFolders(next)
+    }
+
+    @discardableResult
+    func moveConnection(_ id: UUID, to path: String) -> Bool {
+        do {
+            try editFolders { try $0.move(id, to: path, profiles: &$1) }
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
     }
 
     func update(_ draft: ConnectionProfile, password: String?) throws {
@@ -350,19 +407,35 @@ final class Workspace: ObservableObject {
         else { list.append(profile) }
         try PasswordStore.local.save(profile, password: password) { try store.save(list) }
         profiles = list
+        var next = folders
+        next.include(profile.group)
+        next.reveal(profile.group)
+        rememberFolders(next)
     }
 
-    func merge(_ imported: [ConnectionProfile]) throws {
+    func merge(_ archive: ProfileStore.Export) throws {
+        let imported = archive.profiles
         let existing = Set(profiles.map(\.id))
         let merged = profiles + imported.filter { !existing.contains($0.id) }
         try store.save(merged)
         profiles = merged
+        var next = folders
+        for path in archive.folders + merged.map(\.group) { next.include(path) }
+        rememberFolders(next)
     }
 
     func remove(_ profile: ConnectionProfile) throws {
         let list = profiles.filter { $0.id != profile.id }
         try PasswordStore.local.save(profile, password: nil) { try store.save(list) }
+        rememberFolders(folders)
         profiles = list
+    }
+
+    func saveLocalDirectory(_ session: TerminalSession) {
+        var draft = ConnectionProfile()
+        draft.kind = .local
+        draft.localDirectory = session.directoryToSave()
+        edit = draft
     }
 
     func openLocal(directory: String? = nil) {

@@ -149,7 +149,7 @@ struct WorkspaceView: View {
             HStack {
                 Button("导入连接…") { showingSettings = false; importProfiles() }
                 Button("导出连接…") { showingSettings = false; exportProfiles() }
-                    .disabled(workspace.profiles.isEmpty)
+                    .disabled(workspace.profiles.isEmpty && workspace.folders.paths.count == 1)
             }
             Button(workspace.checkingUpdates ? "正在检查更新…" : "检查更新…") {
                 showingSettings = false
@@ -238,7 +238,7 @@ struct WorkspaceView: View {
                 ScrollView(.horizontal) {
                     HStack(spacing: 4) {
                         ForEach(workspace.sessions) { session in
-                            SessionTab(session: session, selected: session.id == workspace.visibleSession?.id,
+                            SessionTab(session: session, workspace: workspace, selected: session.id == workspace.visibleSession?.id,
                                        select: { workspace.select(session.id) }, close: { workspace.close(session) })
                                 .id(session.id)
                         }
@@ -284,7 +284,7 @@ struct WorkspaceView: View {
         panel.allowedContentTypes = [.json]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         perform {
-            let imported = try workspace.store.decode(Data(contentsOf: url))
+            let imported = try workspace.store.readExport(Data(contentsOf: url))
             try workspace.merge(imported)
         }
     }
@@ -294,7 +294,7 @@ struct WorkspaceView: View {
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "dongbinShell Connections.json"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        perform { try workspace.store.save(workspace.profiles, to: url) }
+        perform { try workspace.store.save(workspace.profiles, folders: workspace.folders, to: url) }
     }
 }
 
@@ -337,6 +337,24 @@ private struct ConnectionsDock: View {
     @ObservedObject var workspace: Workspace
     let onRemove: (ConnectionProfile) -> Void
     @ViewState private var search = ""
+    @ViewState private var folderAction: FolderAction?
+    @ViewState private var deleting: String?
+    @ViewState private var bounds: [String: CGRect] = [:]
+    @GestureState private var drag: (title: String, point: CGPoint)?
+
+    private func destination(at point: CGPoint) -> String? {
+        bounds.first { $0.value.contains(point) }?.key
+    }
+
+    private func moveGesture(_ profile: ConnectionProfile) -> some Gesture {
+        DragGesture(minimumDistance: 5, coordinateSpace: .named("folderTree"))
+            .updating($drag) { event, state, _ in state = (profile.title, event.location) }
+            .onEnded { event in
+                if let path = destination(at: event.location), path != profile.group {
+                    workspace.moveConnection(profile.id, to: path)
+                }
+            }
+    }
 
     var body: some View {
         let results = grouped
@@ -346,6 +364,12 @@ private struct ConnectionsDock: View {
                     .font(.system(size: 12, weight: .medium)).foregroundStyle(Surface.accent)
                 Text("连接").font(.system(size: 12, weight: .semibold))
                 Spacer()
+                Button { startFolderAction(.create("")) } label: {
+                    Image(systemName: "folder.badge.plus").foregroundStyle(Surface.muted)
+                        .font(.system(size: 13, weight: .medium)).frame(width: 23, height: 24)
+                }
+                .buttonStyle(WorkbenchButtonStyle())
+                .help("新建文件夹").accessibilityLabel("新建文件夹")
                 Button { workspace.edit = ConnectionProfile() } label: {
                     Image(systemName: "plus").foregroundStyle(Surface.muted)
                         .font(.system(size: 12, weight: .medium)).frame(width: 23, height: 24)
@@ -376,9 +400,19 @@ private struct ConnectionsDock: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(results.names, id: \.self) { group in
-                        ConnectionGroup(name: group, profiles: results.items[group, default: []], expandForSearch: !search.isEmpty) { profile in
-                            profileRow(profile)
+                    ForEach(results.names, id: \.self) { path in
+                        let expanded = !search.isEmpty || !workspace.folders.collapsed.contains(path)
+                        let indent = CGFloat(min(8, max(0, path.split(separator: "/").count - 1))) * 12
+                        FolderHeader(path: path, expanded: expanded, searching: !search.isEmpty,
+                                     workspace: workspace, edit: startFolderAction, remove: { deleting = path },
+                                     targeted: drag.flatMap { destination(at: $0.point) } == path)
+                            .padding(.leading, indent)
+                        if expanded {
+                            ForEach(results.items[path, default: []]) { profile in
+                                profileRow(profile)
+                                    .highPriorityGesture(moveGesture(profile))
+                                    .padding(.leading, indent + 25)
+                            }
                         }
                     }
                     if results.names.isEmpty {
@@ -388,6 +422,16 @@ private struct ConnectionsDock: View {
                     }
                 }
                 .padding(.horizontal, 7).padding(.vertical, 5)
+            }
+            .coordinateSpace(name: "folderTree")
+            .onPreferenceChange(FolderBounds.self) { bounds = $0 }
+            .overlay(alignment: .topLeading) {
+                if let drag {
+                    Text(drag.title).font(.caption).lineLimit(1)
+                        .padding(5).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 4))
+                        .offset(x: drag.point.x + 8, y: drag.point.y + 8)
+                        .allowsHitTesting(false)
+                }
             }
             .frame(maxHeight: .infinity)
             Rectangle().fill(Surface.border).frame(height: 1)
@@ -405,6 +449,25 @@ private struct ConnectionsDock: View {
             .foregroundStyle(Surface.muted).padding(.horizontal, 11).frame(height: 25)
         }
         .background(Surface.sidebar)
+        .sheet(item: $folderAction) { action in
+            FolderForm(action: action, workspace: workspace)
+        }
+        .confirmationDialog("删除文件夹“\(deleting ?? "")”？",
+                            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                            titleVisibility: .visible, presenting: deleting) { path in
+            Button("删除文件夹", role: .destructive) {
+                do { try workspace.editFolders { $0.remove(path, profiles: &$1) } }
+                catch { workspace.error = error.localizedDescription }
+                deleting = nil
+            }
+        } message: { _ in
+            Text("此文件夹及其子文件夹将被移除，所有连接都会移回「已保存的连接」。本地磁盘上的目录和文件不受影响。")
+        }
+    }
+
+    private func startFolderAction(_ action: FolderAction) {
+        search = ""
+        folderAction = action
     }
 
     private var grouped: (names: [String], items: [String: [ConnectionProfile]]) {
@@ -413,13 +476,24 @@ private struct ConnectionsDock: View {
         }
         .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         let items = Dictionary(grouping: result, by: \.group)
-        return (items.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }, items)
+        let folders = workspace.folders
+        if search.isEmpty { return (folders.ordered.filter(folders.visible), items) }
+        var matches = Set<String>()
+        for path in folders.paths where items[path] != nil || path.localizedCaseInsensitiveContains(search)
+            || (path.isEmpty && ConnectionFolders.defaultName.localizedCaseInsensitiveContains(search)) {
+            var ancestor = path
+            repeat {
+                matches.insert(ancestor)
+                ancestor = ConnectionFolders.parent(ancestor)
+            } while !ancestor.isEmpty
+        }
+        return (folders.ordered.filter(matches.contains), items)
     }
 
     private func profileRow(_ profile: ConnectionProfile) -> some View {
         let isCurrent = workspace.visibleSession?.profile?.id == profile.id
         return Button {
-            if let running = workspace.sessions.first(where: { $0.profile?.id == profile.id }) { workspace.select(running.id) }
+            if profile.kind != .local, let running = workspace.sessions.first(where: { $0.profile?.id == profile.id }) { workspace.select(running.id) }
             else { open(profile) }
         } label: {
             HStack(spacing: 7) {
@@ -445,6 +519,14 @@ private struct ConnectionsDock: View {
                     workspace.openFiles(for: profile)
                 }
             }
+            Menu("移到文件夹") {
+                ForEach(workspace.folders.ordered, id: \.self) { path in
+                    Button(path.isEmpty ? ConnectionFolders.defaultName : path) {
+                        workspace.moveConnection(profile.id, to: path)
+                    }
+                    .disabled(profile.group == path)
+                }
+            }
             Button("编辑连接…") { workspace.edit = profile }
             Button("复制连接…") {
                 var copy = profile
@@ -458,36 +540,6 @@ private struct ConnectionsDock: View {
 
     private func open(_ profile: ConnectionProfile) {
         do { try workspace.open(profile) } catch { workspace.error = error.localizedDescription }
-    }
-}
-
-private struct ConnectionGroup<Row: View>: View {
-    let name: String
-    let profiles: [ConnectionProfile]
-    let expandForSearch: Bool
-    let row: (ConnectionProfile) -> Row
-    @ViewState private var expanded = true
-
-    var body: some View {
-        Button { expanded.toggle() } label: {
-            HStack(spacing: 6) {
-                Image(systemName: expanded || expandForSearch ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 8, weight: .semibold)).foregroundStyle(Surface.muted)
-                    .frame(width: 10)
-                Image(systemName: "folder.fill").foregroundStyle(Surface.folder).accessibilityHidden(true)
-                Text(name.isEmpty ? "已保存的连接" : name).fontWeight(.medium).lineLimit(1)
-                Spacer()
-            }
-            .font(.system(size: 11))
-            .padding(.horizontal, 5).frame(height: 24)
-        }
-        .buttonStyle(WorkbenchButtonStyle())
-        .disabled(expandForSearch)
-        .accessibilityValue(expanded || expandForSearch ? "已展开" : "已折叠")
-        if expanded || expandForSearch {
-            ForEach(profiles, content: row)
-                .padding(.leading, 13)
-        }
     }
 }
 
@@ -588,6 +640,7 @@ private struct WorkspaceHome: View {
 
 private struct SessionTab: View {
     @ObservedObject var session: TerminalSession
+    let workspace: Workspace
     let selected: Bool
     let select: () -> Void
     let close: () -> Void
@@ -620,6 +673,10 @@ private struct SessionTab: View {
         .background(selected ? Surface.accent.opacity(0.14) : Surface.toolbar, in: RoundedRectangle(cornerRadius: 5))
         .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(selected ? Surface.accent.opacity(0.38) : Surface.border) }
         .contextMenu {
+            if session.isLocalShell && session.state.canSend {
+                Button("保存当前目录为本地终端…") { workspace.saveLocalDirectory(session) }
+                Divider()
+            }
             Button("断开") { session.stop() }
             Button("重新连接") { session.reconnect() }
             Button("关闭标签", action: close)

@@ -29,6 +29,10 @@ struct HarborApp: App {
                     .keyboardShortcut("n", modifiers: .command)
                 Button("新建本地终端") { workspace.openLocal() }
                     .keyboardShortcut("t", modifiers: .command)
+                Button("保存当前目录为本地终端…") {
+                    if let session = workspace.visibleSession { workspace.saveLocalDirectory(session) }
+                }
+                .disabled(workspace.visibleSession?.isLocalShell != true)
                 Button("恢复上次连接", action: workspace.restore)
             }
             CommandMenu("终端") {

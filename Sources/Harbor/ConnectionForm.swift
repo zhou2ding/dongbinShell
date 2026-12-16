@@ -25,10 +25,34 @@ struct ConnectionForm: View {
             }
             Divider()
             Form {
-                Section(draft.kind.title + " 连接") {
+                Section(draft.kind == .local ? "本地终端" : draft.kind.title + " 连接") {
                     TextField("名称", text: $draft.name, prompt: Text("可选"))
-                    TextField("分组", text: $draft.group, prompt: Text("可选"))
-                    if draft.kind == .serial {
+                    HStack {
+                        TextField("文件夹", text: $draft.group, prompt: Text(ConnectionFolders.defaultName))
+                        Menu("选择文件夹") {
+                            ForEach(workspace.folders.ordered, id: \.self) { path in
+                                Button(path.isEmpty ? ConnectionFolders.defaultName : path) { draft.group = path }
+                            }
+                        }
+                        .fixedSize()
+                    }
+                    if draft.kind == .local {
+                        HStack {
+                            TextField("启动目录", text: Binding(
+                                get: { draft.localDirectory ?? "" },
+                                set: { draft.localDirectory = $0 }
+                            ), prompt: Text("~/Projects"))
+                            Button("选择目录…") {
+                                let panel = NSOpenPanel()
+                                panel.canChooseDirectories = true
+                                panel.canChooseFiles = false
+                                panel.canCreateDirectories = true
+                                if panel.runModal() == .OK { draft.localDirectory = panel.url?.path }
+                            }
+                        }
+                        Text("名称留空时使用文件夹名。每次打开都会进入这个目录。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if draft.kind == .serial {
                         serialInput
                     } else {
                         TextField(draft.kind == .s3 ? "存储桶路径" : "主机",
@@ -106,7 +130,7 @@ struct ConnectionForm: View {
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("仅保存") { submit(connect: false) }
-                Button("保存并连接") { submit(connect: true) }.keyboardShortcut(.defaultAction)
+                Button(draft.kind == .local ? "保存并打开" : "保存并连接") { submit(connect: true) }.keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 24).padding(.vertical, 14)
         }
@@ -182,7 +206,11 @@ struct ConnectionForm: View {
                 guard let value = Int(entered) else { throw ConnectionError.invalid("端口必须是整数。") }
                 draft.port = value
             }
+            if ConnectionFolders.canonical(draft.group) == ConnectionFolders.defaultName {
+                draft.group = ""
+            }
             let profile = try draft.validated()
+            if profile.kind == .local { _ = try profile.startingDirectory() }
             var value: String?
             if profile.supportsPassword && rememberPassword {
                 if !password.isEmpty {

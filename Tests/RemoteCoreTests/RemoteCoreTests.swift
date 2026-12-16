@@ -169,6 +169,75 @@ private func expectFailure<Failure: Error>(_ failure: Failure.Type, line: UInt =
     throw CheckFailure(description: "Expected \(failure) at line \(line)")
 }
 
+private func folderManagement() throws {
+    let root = try scratchDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = ProfileStore(file: root.appendingPathComponent("connections.json"))
+    var a = ConnectionProfile()
+    a.host = "example"
+    a.group = "dev"
+    var b = ConnectionProfile()
+    b.kind = .local
+    b.localDirectory = root.path
+    b.group = "devops"
+    try store.save([a, b])
+    var list = try store.load()
+    var tree = ConnectionFolders(profiles: list)
+    try expect(tree.paths == ["", "dev", "devops"])
+    try tree.create(in: "dev", name: " 测试 ")
+    try tree.create(in: "dev/测试", name: "空目录")
+    try expectFailure(ConnectionError.self) { try tree.create(in: "dev", name: "测试") }
+    try expectFailure(ConnectionError.self) { try tree.create(in: "dev", name: "bad/name") }
+    try expectFailure(ConnectionError.self) { try tree.rename("dev", to: "devops", profiles: &list) }
+    tree.collapsed.insert("dev")
+    try expect(!tree.visible("dev/测试/空目录") && tree.visible("devops"))
+    try tree.move(a.id, to: "dev/测试", profiles: &list)
+    try expect(tree.visible("dev/测试") && list[0].passwordScope == a.passwordScope)
+    tree.collapsed.insert("dev/测试")
+    try tree.rename("dev", to: "开发", profiles: &list)
+    try expect(tree.collapsed == ["开发/测试"] && tree.paths.contains("开发/测试/空目录"))
+    try expect(list[0].group == "开发/测试" && list[1] == b)
+    let export = root.appendingPathComponent("export.json")
+    try store.save(list, folders: tree, to: export)
+    let archive = try store.readExport(Data(contentsOf: export))
+    try expect(archive.profiles == list)
+    try expect(ConnectionFolders(profiles: list, extra: archive.folders).paths == tree.paths)
+    tree.remove("开发", profiles: &list)
+    a.group = ""
+    try expect(list == [a, b] && tree.paths == ["", "devops"] && tree.collapsed.isEmpty)
+    try expectFailure(ConnectionError.self) { try tree.move(b.id, to: "gone", profiles: &list) }
+    tree.remove("", profiles: &list)
+    try expect(list == [a, b])
+}
+
+private func localProfiles() throws {
+    let root = try scratchDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let directory = root.appendingPathComponent("项目 A & B; $HOME")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    let store = ProfileStore(file: root.appendingPathComponent("connections.json"))
+    var remote = ConnectionProfile()
+    remote.host = "lab"
+    var draft = remote
+    draft.id = UUID()
+    draft.kind = .local
+    draft.localDirectory = directory.path
+    let local = try draft.validated()
+    try expect(local.title == directory.lastPathComponent && local.host.isEmpty && !local.supportsPassword)
+    try expect(try local.startingDirectory() == directory.path)
+    try expect(try local.terminalCommand().arguments == ["-l"])
+    try store.save([remote, local])
+    try FileManager.default.removeItem(at: directory)
+    try expect(try store.load() == [remote, local])
+    try expectFailure(ConnectionError.self) { _ = try local.startingDirectory() }
+    draft.localDirectory = store.file.path
+    try expectFailure(ConnectionError.self) { _ = try draft.validated().startingDirectory() }
+    draft.localDirectory = "~"
+    try expect(try draft.validated().startingDirectory() == FileManager.default.homeDirectoryForCurrentUser.path)
+    draft.localDirectory = "relative"
+    try expectFailure(ConnectionError.self) { _ = try draft.validated() }
+}
+
 private func releaseComparison() throws {
     func release(_ tag: String, draft: Bool = false, preview: Bool = false) throws -> Release {
         let json = #"{"tag_name":"\#(tag)","draft":\#(draft),"prerelease":\#(preview)}"#
@@ -187,6 +256,8 @@ private func releaseComparison() throws {
 @main
 private enum Check {
     static func main() throws {
+        try folderManagement()
+        try localProfiles()
         try releaseComparison()
         try sshCommandsPreserveOpenSSHConfigAndKeepalive()
         try forwardingDefaultsToLoopbackAndRejectsInvalidTargets()
@@ -195,6 +266,6 @@ private enum Check {
         try savedPasswordsStayLocal()
         try sftpListsAndTransfersPipelinedBytesWithoutOverwriting()
         try sftpEditsTextAndChecksOriginalBeforeReplacing()
-        print("PASS: release comparison, local password storage, SSH options, loopback forwarding, profiles, SFTP integrity, edit write-back, mode/BOM preservation, and conflicting edits.")
+        print("PASS: folders, local directories, release comparison, local password storage, SSH options, loopback forwarding, profiles, SFTP integrity, edit write-back, mode/BOM preservation, and conflicting edits.")
     }
 }

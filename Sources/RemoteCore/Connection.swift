@@ -25,11 +25,12 @@ public enum ConnectionError: LocalizedError {
 }
 
 public enum ConnectionKind: String, Codable, CaseIterable, Identifiable, Sendable {
-    case ssh, mosh, sftp, tunnel, serial, telnet, rlogin, ftp, rdp, vnc, xdmcp, s3
+    case ssh, local, mosh, sftp, tunnel, serial, telnet, rlogin, ftp, rdp, vnc, xdmcp, s3
 
     public var id: Self { self }
     public var title: String {
         switch self {
+        case .local: return "本地终端"
         case .tunnel: return "SSH 隧道"
         case .serial: return "串口"
         case .s3: return "Amazon S3"
@@ -60,7 +61,7 @@ public enum ConnectionKind: String, Codable, CaseIterable, Identifiable, Sendabl
         case .rdp: return 3389
         case .vnc: return 5900
         case .xdmcp: return 177
-        case .serial, .s3: return nil
+        case .local, .serial, .s3: return nil
         }
     }
 }
@@ -82,6 +83,7 @@ public struct ConnectionProfile: Codable, Identifiable, Equatable, Sendable {
     public var kind: ConnectionKind = .ssh
     public var name = ""
     public var group = ""
+    public var localDirectory: String?
     public var host = ""
     public var username = ""
     public var port: Int?
@@ -100,8 +102,27 @@ public struct ConnectionProfile: Codable, Identifiable, Equatable, Sendable {
 
     public init() {}
 
-    public var title: String { name.isEmpty ? host : name }
+    public var title: String {
+        if !name.isEmpty { return name }
+        if kind == .local, let localDirectory { return (localDirectory as NSString).lastPathComponent }
+        return host
+    }
+
+    // Only check availability on save or launch. An unmounted volume must not block loading other profiles.
+    public func startingDirectory() throws -> String {
+        guard kind == .local, let path = localDirectory else {
+            throw ConnectionError.invalid("请选择本地目录。")
+        }
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &directory),
+              directory.boolValue, access(path, X_OK) == 0 else {
+            throw ConnectionError.invalid("无法进入目录“\(path)”。请检查目录是否存在、磁盘是否已挂载，或编辑连接重新选择目录。")
+        }
+        return path
+    }
+
     public var endpoint: String {
+        if kind == .local { return localDirectory ?? "" }
         let address = username.isEmpty ? host : "\(username)@\(host)"
         if let port, port != kind.defaultPort { return "\(address):\(port)" }
         return address
@@ -109,18 +130,31 @@ public struct ConnectionProfile: Codable, Identifiable, Equatable, Sendable {
 
     public func validated() throws -> Self {
         var profile = self
+        if kind != .local { profile.localDirectory = nil }
         profile.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
         if profile.host.hasPrefix("["), profile.host.hasSuffix("]") {
             profile.host = String(profile.host.dropFirst().dropLast())
         }
         profile.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        profile.group = group.trimmingCharacters(in: .whitespacesAndNewlines)
+        profile.group = ConnectionFolders.canonical(group)
         profile.username = username.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.jumpHosts = jumpHosts.split(separator: ",", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: ",")
         profile.targetHost = targetHost.trimmingCharacters(in: .whitespacesAndNewlines)
 
         switch profile.kind {
+        case .local:
+            guard let path = localDirectory, !path.contains("\0"),
+                  path.hasPrefix("/") || path == "~" || path.hasPrefix("~/") else {
+                throw ConnectionError.invalid("请选择目录，或输入以 / 或 ~/ 开头的路径。")
+            }
+            var local = ConnectionProfile()
+            local.id = id
+            local.kind = .local
+            local.name = profile.name
+            local.group = profile.group
+            local.localDirectory = (path as NSString).expandingTildeInPath
+            return local
         case .serial:
             guard profile.host.hasPrefix("/dev/cu."), !profile.host.dropFirst(8).contains("/") else {
                 throw ConnectionError.invalid("请选择 /dev/cu. 开头的串口设备。")
@@ -177,6 +211,8 @@ public struct ConnectionProfile: Codable, Identifiable, Equatable, Sendable {
     public func terminalCommand(socket: String? = nil, display: String? = nil) throws -> LaunchCommand {
         let destination = bracketIPv6(host)
         switch kind {
+        case .local:
+            return LaunchCommand(ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh", ["-l"])
         case .ssh, .tunnel, .sftp:
             var args = sshOptions
             if let socket { args += ["-o", "ControlMaster=yes", "-o", "ControlPersist=no", "-S", socket] }
