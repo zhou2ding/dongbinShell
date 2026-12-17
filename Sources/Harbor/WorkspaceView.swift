@@ -841,15 +841,27 @@ private struct TerminalPane: View {
             HStack(spacing: 7) {
                 Circle().fill(statusColor)
                     .frame(width: 6, height: 6).accessibilityHidden(true)
-                Text(session.statusLabel).lineLimit(1)
+                Text(session.statusLabel).lineLimit(1).layoutPriority(2)
                 if let profile = session.profile {
-                    Rectangle().fill(palette.border).frame(width: 1, height: 10).accessibilityHidden(true)
-                    Text(profile.endpoint).font(interfaceSize.detail.monospaced()).lineLimit(1).truncationMode(.middle)
-                    if [ConnectionKind.ssh, .tunnel].contains(profile.kind), profile.keepAlive > 0 {
-                        Text("保活 \(profile.keepAlive) 秒").lineLimit(1)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 7) {
+                            Rectangle().fill(palette.border).frame(width: 1, height: 10).accessibilityHidden(true)
+                            Text(profile.endpoint).font(interfaceSize.detail.monospaced())
+                            if [ConnectionKind.ssh, .tunnel].contains(profile.kind), profile.keepAlive > 0 {
+                                Text("保活 \(profile.keepAlive) 秒")
+                            }
+                        }.fixedSize()
+                        Text(profile.endpoint).font(interfaceSize.detail.monospaced())
+                            .lineLimit(1).truncationMode(.middle).frame(minWidth: 78, alignment: .leading)
+                        Color.clear.frame(width: 0)
                     }
+                    .help(profile.endpoint)
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: 0)
+                if let profile = session.profile, profile.kind == .ssh,
+                   session.state.canSend, let socket = session.socket {
+                    ServerInfoButton(profile: profile, socket: socket).layoutPriority(1)
+                }
                 if !session.state.canSend {
                     Button("重新连接") { session.reconnect() }
                         .buttonStyle(.borderless)

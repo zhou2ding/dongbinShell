@@ -330,6 +330,88 @@ private func localProfiles() throws {
     try expectFailure(ConnectionError.self) { _ = try draft.validated() }
 }
 
+private func serverInfo() throws {
+    for address in ["10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "100.64.0.1", "fd12::1"] {
+        try expect(ServerAddress(address)?.isPublic == false)
+    }
+    for address in ["8.8.8.8", "172.15.0.1", "172.32.0.1", "2606:4700:4700::1111"] {
+        try expect(ServerAddress(address)?.isPublic == true)
+    }
+    for address in ["127.0.0.1", "::1", "::", "0.0.0.0", "fe80::1", "169.254.169.254", "224.0.0.1",
+                    "2001:db8::1", "192.0.2.3", "node", "1.1.1.1\n", "1.1.1.1\0extra"] {
+        try expect(ServerAddress(address) == nil)
+    }
+    let linux = try ServerInfo(output: """
+        login banner
+        DBS-INFO-1
+        os Linux
+        name node-01.example
+        ip 10.0.0.8
+        ip ::ffff:10.0.0.8
+        ip 127.0.0.1
+        ip 2606:4700:4700:0:0:0:0:1111
+        cpu 100 0 50 300 10 0 0 0 50 0
+        MemTotal: 8000 kB
+        MemFree: 100 kB
+        MemAvailable: 3200 kB
+        cpu 120 0 60 365 15 0 0 0 62 0
+        disk\t234\t1000\t/mnt/my data
+        disk\t90\t100\t/
+        disk\t90\t100\t/
+        DBS-END
+        ip 1.1.1.1
+        """)
+    try expect(linux.system == "Linux" && linux.hostname == "node-01.example")
+    try expect(linux.addresses.map(\.value) == ["10.0.0.8", "2606:4700:4700::1111"])
+    try expect(linux.cpu == 0.3 && linux.memory?.fraction == 0.6)
+    try expect(linux.disks.map(\.mount) == ["/", "/mnt/my data"])
+    try expect(linux.disks.first?.usage.fraction == 0.9)
+    let mac = try ServerInfo(output: "DBS-INFO-1\nos Darwin\nidle 91.5\nMemTotal: 20\nMemAvailable: 8\nDBS-END")
+    try expect(mac.cpu == 0.085 && mac.memory?.usedKiB == 12)
+    let partial = try ServerInfo(output: """
+        DBS-INFO-1
+        os Linux
+        name node;bad
+        cpu 5 0 1 2
+        cpu 4 0 1 4
+        MemTotal: 100
+        MemFree: 10
+        Cached: 20
+        Buffers: 5
+        SReclaimable: 3
+        Shmem: 1
+        disk\t123\t0\t/
+        disk\t1\t18446744073709551615\t/data
+        DBS-END
+        """)
+    try expect(partial.hostname == nil && partial.cpu == nil && partial.disks.isEmpty)
+    try expect(partial.memory?.usedKiB == 63)
+    try expectFailure(ServerProbeError.self) { _ = try ServerInfo(output: "DBS-INFO-1\nos Linux\n") }
+}
+
+private func serverProbeChannel() async throws {
+    let probe = ServerProbe(host: "qa-alias", socket: "/tmp/example/ssh")
+    let command = probe.channel(script: ServerProbe.snapshotScript)
+    try expect(command.arguments.contains("ProxyCommand=/usr/bin/false"))
+    try expect(command.arguments.contains("BatchMode=yes"))
+    try expect(command.arguments.contains("ControlMaster=no"))
+    try expect(command.arguments.contains("/tmp/example/ssh"))
+    try expect(!ServerProbe.snapshotScript.contains("ipify") && !ServerProbe.snapshotScript.contains("curl"))
+    let text = try await ServerProbe.run(LaunchCommand("/bin/echo", ["ok"]))
+    try expect(text == "ok\n")
+    do {
+        _ = try await ServerProbe.run(LaunchCommand("/bin/sleep", ["3"]), timeout: .milliseconds(100))
+        throw CheckFailure(description: "Expected timeout")
+    } catch ServerProbeError.timedOut {}
+    let task = Task { try await ServerProbe.run(LaunchCommand("/bin/sleep", ["3"])) }
+    try await Task.sleep(for: .milliseconds(100))
+    task.cancel()
+    do {
+        _ = try await task.value
+        throw CheckFailure(description: "Expected cancellation")
+    } catch is CancellationError {}
+}
+
 private func releaseComparison() throws {
     func release(_ tag: String, draft: Bool = false, preview: Bool = false) throws -> Release {
         let json = #"{"tag_name":"\#(tag)","draft":\#(draft),"prerelease":\#(preview)}"#
@@ -339,6 +421,7 @@ private func releaseComparison() throws {
     try expect(try release("v1.1.0").compare(to: "1.0.4") == .orderedDescending)
     try expect(try release("v1.1.0").compare(to: "1.0.5") == .orderedDescending)
     try expect(try release("v1.1.0").compare(to: "1.1.0") == .orderedSame)
+    try expect(try release("v1.2.0").compare(to: "1.1.0") == .orderedDescending)
     try expect(try release("1.0.3").compare(to: "1.0.3") == .orderedSame)
     try expect(try release("v1.0.1").compare(to: "1.0.3") == .orderedAscending)
     try expect(try release("v2.0.0").compare(to: "1.10.9") == .orderedDescending)
@@ -350,7 +433,9 @@ private func releaseComparison() throws {
 
 @main
 private enum Check {
-    static func main() throws {
+    static func main() async throws {
+        try serverInfo()
+        try await serverProbeChannel()
         try paneSizes()
         try folderOrdering()
         try connectionOrdering()
@@ -364,6 +449,6 @@ private enum Check {
         try savedPasswordsStayLocal()
         try sftpListsAndTransfersPipelinedBytesWithoutOverwriting()
         try sftpEditsTextAndChecksOriginalBeforeReplacing()
-        print("PASS: pane sizes, folders, local directories, release comparison, local password storage, SSH options, loopback forwarding, profiles, SFTP integrity, edit write-back, mode/BOM preservation, and conflicting edits.")
+        print("PASS: server info, multiplexing options, timeout and cancellation, pane sizes, folders, local directories, release comparison, local password storage, SSH options, loopback forwarding, profiles, SFTP integrity, edit write-back, mode/BOM preservation, and conflicting edits.")
     }
 }
